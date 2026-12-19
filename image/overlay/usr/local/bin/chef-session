@@ -58,11 +58,13 @@ if [ -n "${CHEF_OLLAMA_URL:-}" ]; then
 else
   export CHEF_OLLAMA_URL="http://127.0.0.1:11434"
 fi
+OLLAMA_DETECTED=0
 if [ "$OLLAMA_PINNED" = "0" ] && [ "${CHEF_DETECT_HOST_OLLAMA:-1}" = "1" ]; then
   i=0
   while [ "$i" -lt 3 ]; do
     if python3 -c 'import sys,urllib.request; sys.exit(0 if urllib.request.urlopen("http://10.0.2.100:11434/api/tags", timeout=0.5).status == 200 else 1)' 2>/dev/null; then
       export CHEF_OLLAMA_URL="http://10.0.2.100:11434"
+      OLLAMA_DETECTED=1
       log "host Ollama relay detected at $CHEF_OLLAMA_URL"
       break
     fi
@@ -70,6 +72,16 @@ if [ "$OLLAMA_PINNED" = "0" ] && [ "${CHEF_DETECT_HOST_OLLAMA:-1}" = "1" ]; then
     i=$((i + 1))
   done
 fi
+if [ "$OLLAMA_DETECTED" = "0" ]; then
+  if [ "$OLLAMA_PINNED" = "1" ]; then
+    log "using pinned Ollama endpoint $CHEF_OLLAMA_URL"
+  else
+    log "no host Ollama relay detected at 10.0.2.100:11434; using $CHEF_OLLAMA_URL (offline planner if unreachable)"
+  fi
+fi
+echo "$CHEF_OLLAMA_URL" > /run/chef/ollama.url 2>/dev/null || true
+chmod 600 /run/chef/ollama.url 2>/dev/null || true
+log "Ollama endpoint: $CHEF_OLLAMA_URL"
 
 /usr/local/bin/chef-agentd \
   --socket /run/chef/agent.sock \

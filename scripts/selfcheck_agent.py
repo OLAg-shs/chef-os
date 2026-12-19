@@ -10,6 +10,8 @@ sys.path.insert(0, ROOT)
 
 from agentd import policy  # noqa: E402
 from agentd.agent import AgentEngine  # noqa: E402
+from agentd.backends import HeuristicBackend, OllamaBackend  # noqa: E402
+from agentd.tools import AgentTools  # noqa: E402
 
 
 class FakeTools:
@@ -34,10 +36,30 @@ class ScriptedBackend:
         return {"name": "scripted", "model": "selfcheck"}
 
 
+class CountingBackend:
+    def next_action(self, goal, history, tool_schemas=None):
+        return shell(f"echo step {len(history)}")
+
+    def describe(self):
+        return {"name": "counting", "model": "selfcheck"}
+
+
 def engine_with(actions):
     tools = FakeTools()
     db = os.path.join(tempfile.mkdtemp(prefix="chef-selfcheck-"), "agent.db")
     return AgentEngine(tools, ScriptedBackend(actions), db, tempfile.mkdtemp(prefix="chef-art-")), tools
+
+
+def real_engine_with(actions):
+    root = tempfile.mkdtemp(prefix="chef-selfcheck-real-")
+    tools = AgentTools(artifacts_dir=os.path.join(root, "art"), workspace=os.path.join(root, "ws"))
+    return AgentEngine(tools, ScriptedBackend(actions), os.path.join(root, "agent.db"), os.path.join(root, "art")), tools
+
+
+def heuristic_engine():
+    root = tempfile.mkdtemp(prefix="chef-selfcheck-heuristic-")
+    tools = AgentTools(artifacts_dir=os.path.join(root, "art"), workspace=os.path.join(root, "ws"))
+    return AgentEngine(tools, HeuristicBackend(), os.path.join(root, "agent.db"), os.path.join(root, "art")), tools
 
 
 def shell(cmd):
@@ -57,6 +79,8 @@ def check_policy():
         ("run_shell", {"cmd": "cat shadow", "cwd": "/etc"}, "confirm"),
         ("run_shell", {"cmd": "PATH=/tmp cat /etc/passwd"}, "confirm"),
         ("file_ops", {"action": "write", "path": "/root/chef-workspace/os-build/PLAN.md", "content": "x"}, "safe"),
+        ("file_ops", {"action": "create", "path": "/tmp/chef-selfcheck.txt", "content": "x"}, "safe"),
+        ("file_ops", {"action": "create", "path": "/etc/passwd", "content": "x"}, "confirm"),
         ("file_ops", {"action": "read", "path": "/run/chef/agent.token"}, "blocked"),
         ("file_ops", {"action": "write", "path": "/etc/passwd", "content": "x"}, "confirm"),
     ]
@@ -100,7 +124,7 @@ def check_autopilot():
 
 
 def check_continue_and_max_steps():
-    eng, tools = engine_with([DONE])
+    eng, tools = engine_with([shell("df -h /"), DONE, shell("df -h /"), DONE])
     first = eng.start_goal("first goal")
     assert first["status"] == "completed", first
     second = eng.continue_goal("next step")
@@ -108,7 +132,9 @@ def check_continue_and_max_steps():
     assert "Previous goal: first goal" in second["goal"], second["goal"]
     assert "Next instruction: next step." in second["goal"], second["goal"]
 
-    eng, tools = engine_with([shell("df -h /")])
+    tools = FakeTools()
+    db = os.path.join(tempfile.mkdtemp(prefix="chef-selfcheck-loop-"), "agent.db")
+    eng = AgentEngine(tools, CountingBackend(), db, tempfile.mkdtemp(prefix="chef-art-"))
     stopped = eng.start_goal("loop", max_steps=3)
     assert stopped["status"] == "stopped", stopped
     assert stopped["steps_count"] == 3, stopped["steps_count"]
@@ -124,9 +150,89 @@ def check_continue_and_max_steps():
         raise AssertionError("continue_goal allowed while previous task is awaiting approval")
 
 
+def check_completion_gate():
+    path = f"/tmp/chef-selfcheck-premature-{os.getpid()}.txt"
+    eng, _ = engine_with([DONE])
+    task = eng.start_goal(f"Create a file at {path} containing hello")
+    assert task["status"] == "failed", task
+    assert "without running any tools" in task["result"], task["result"]
+    assert not os.path.exists(path), path
+
+    eng, _ = engine_with([shell("true"), DONE])
+    task = eng.start_goal(f"Create a file at {path} containing hello")
+    assert task["status"] == "failed", task
+    assert "does not exist" in task["result"], task["result"]
+    assert not os.path.exists(path), path
+
+
+def check_repeated_failure():
+    bad = {"thought": "bad", "tool": "file_ops", "args": {"action": "frobnicate", "path": "/tmp/x"}}
+    eng, _ = engine_with([bad])
+    task = eng.start_goal("do something")
+    assert task["status"] == "failed", task
+    assert "3 identical" in task["result"], task["result"]
+    assert task["steps_count"] == 3, task["steps_count"]
+
+    path = f"/tmp/chef-selfcheck-repeat-{os.getpid()}.txt"
+    read = {"thought": "read", "tool": "file_ops", "args": {"action": "read", "path": path}}
+    write = {"thought": "write", "tool": "file_ops", "args": {"action": "write", "path": path, "content": "hi"}}
+    eng, _ = real_engine_with([write, read, read, read])
+    task = eng.start_goal(f"Create a file at {path} containing hi and verify it")
+    assert task["status"] == "completed", task
+    assert "Created and verified" in task["result"] and "hi" in task["result"], task["result"]
+    os.unlink(path)
+
+
+def check_file_write_and_verify():
+    path = f"/tmp/chef-selfcheck-write-{os.getpid()}.txt"
+    actions = [
+        {"thought": "create", "tool": "file_ops", "args": {"action": "create", "path": path, "content": "hello-chef"}},
+        {"thought": "read", "tool": "file_ops", "args": {"action": "read", "path": path}},
+        DONE,
+    ]
+    eng, _ = real_engine_with(actions)
+    task = eng.start_goal(f"Create a file at {path} containing hello-chef and verify it")
+    assert task["status"] == "completed", task
+    assert task["steps_count"] == 2, task["steps_count"]
+    assert open(path, encoding="utf-8").read() == "hello-chef"
+    os.unlink(path)
+
+    eng, _ = heuristic_engine()
+    task = eng.start_goal(f"Create a file at {path} containing exactly the text hello-chef, then read it back to verify.")
+    assert task["status"] == "completed", task
+    assert task["steps_count"] == 2, task["steps_count"]
+    assert "hello-chef" in (task["result"] or ""), task["result"]
+    assert open(path, encoding="utf-8").read() == "hello-chef"
+    os.unlink(path)
+
+
+def check_honest_offline_planner():
+    eng, _ = heuristic_engine()
+    task = eng.start_goal("Delete the moon")
+    assert task["status"] == "failed", task
+    assert task["steps_count"] == 0, task["steps_count"]
+    assert "Offline planner could not perform this goal" in (task["result"] or ""), task["result"]
+    assert "Nothing was executed" in (task["result"] or ""), task["result"]
+
+    tools = FakeTools()
+    db = os.path.join(tempfile.mkdtemp(prefix="chef-selfcheck-fallback-"), "agent.db")
+    backend = OllamaBackend(url="http://127.0.0.1:9")
+    eng = AgentEngine(tools, backend, db, tempfile.mkdtemp(prefix="chef-art-"))
+    task = eng.start_goal("Report system status with CPU, memory and uptime.")
+    assert task["status"] == "completed", task
+    assert "Offline fallback used because the model backend failed" in (task["result"] or ""), task["result"]
+    assert "last_error" in eng.health()["backend"], eng.health()["backend"]
+    events = eng.events_since(0)["events"]
+    assert any(e.get("kind") == "backend_fallback" for e in events), events
+
+
 if __name__ == "__main__":
     check_policy()
     check_approval_flow()
     check_autopilot()
     check_continue_and_max_steps()
-    print("[selfcheck] agent policy/approval/autopilot/continue/max_steps checks passed")
+    check_completion_gate()
+    check_repeated_failure()
+    check_file_write_and_verify()
+    check_honest_offline_planner()
+    print("[selfcheck] agent policy/approval/autopilot/continue/max_steps/completion/file/fallback checks passed")

@@ -8,7 +8,7 @@ DIST_DIR="$ROOT_DIR/dist"
 ISO_PATH="$DIST_DIR/chef-os.iso"
 ROOTFS="$BUILD_DIR/rootfs"
 ISO_ROOT="$BUILD_DIR/iso_root"
-TOOLS_DIR="${CHEF_TOOLS:-/home/bronsoftlab/tools}"
+TOOLS_DIR="${CHEF_TOOLS:-$HOME/tools}"
 LIMINE_DIR="${LIMINE_DIR:-$TOOLS_DIR/limine/share/limine}"
 
 # User-space server toolchain fallbacks (harmless when absent on other hosts).

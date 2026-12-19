@@ -8,7 +8,7 @@ set -euo pipefail
 umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOOLS_DIR="${CHEF_TOOLS:-/home/bronsoftlab/tools}"
+TOOLS_DIR="${CHEF_TOOLS:-$HOME/tools}"
 for d in "$TOOLS_DIR/chefos-pkgs/root/usr/bin" "$TOOLS_DIR/qemu-local/usr/bin"; do
   [ -d "$d" ] && PATH="$d:$PATH"
 done
@@ -63,6 +63,8 @@ if [ "$HOST_OLLAMA" != "0" ]; then
     fi
   elif [ "$HOST_OLLAMA" = "1" ]; then
     echo "[qemu] WARNING: QEMU_HOST_OLLAMA=1 but host Ollama is not reachable at 127.0.0.1:11434" >&2
+  else
+    echo "[qemu] host Ollama not reachable at 127.0.0.1:11434; guest will use the offline planner unless CHEF_OLLAMA_URL points elsewhere" >&2
   fi
 fi
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -12,6 +13,16 @@ from .tools import TOOL_SCHEMAS
 
 DEFAULT_MAX_STEPS = 24
 
+ACTION_WORDS = re.compile(
+    r"\b(create|write|save|make|delete|remove|move|copy|rename|edit|patch|install|"
+    r"run|execute|open|launch|type|click|capture|verify|check|fix|build|continue)\b",
+    re.I,
+)
+CREATE_FILE_RE = re.compile(
+    r"\b(create|write|save|make|touch)\b[^.;\n]{0,100}?(/root/chef-workspace/[^\s'\"`,;]+|/tmp/[^\s'\"`,;]+)",
+    re.I,
+)
+
 
 def _config_int(name, default, low=1, high=100):
     try:
@@ -21,6 +32,15 @@ def _config_int(name, default, low=1, high=100):
 
 
 MAX_STEPS = _config_int("CHEF_MAX_STEPS", DEFAULT_MAX_STEPS)
+
+
+def _create_file_paths(goal):
+    paths = []
+    for match in CREATE_FILE_RE.finditer(goal or ""):
+        path = match.group(2).rstrip(".)]")
+        if path not in paths:
+            paths.append(path)
+    return paths
 
 
 class AgentEngine:
@@ -117,6 +137,8 @@ class AgentEngine:
             "steps_count": len(task["steps"]),
             "pending": self._public_pending(task["pending"]) if task.get("pending") else None,
         }
+        if task.get("backend_error"):
+            out["backend_error"] = task["backend_error"]
         if include_steps:
             out["steps"] = [self._public_step(s) for s in task["steps"][-MAX_STEPS:]]
         else:
@@ -318,6 +340,42 @@ class AgentEngine:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    def _completion_issue(self, task, final):
+        """Reject model finals that are not backed by real successful tool work."""
+        steps = task.get("steps") or []
+        results = [s.get("result") or {} for s in steps]
+        rejected = any(r.get("error") == "rejected by user" for r in results)
+        failed = [r for r in results if not r.get("ok")]
+        if steps and not rejected and len(failed) == len(steps):
+            detail = next((r.get("error") or r.get("stderr") or r.get("stdout") or "unknown error" for r in failed), "")
+            return f"No action succeeded; nothing was completed. Last error: {str(detail)[:300]}"
+        if not steps and ACTION_WORDS.search(task.get("goal", "")):
+            return "The model returned a final answer without running any tools; nothing was executed."
+        for path in _create_file_paths(task.get("goal", "")):
+            if not os.path.exists(path):
+                return f"Claimed completion but the requested file does not exist: {path}"
+        return None
+
+    def _repeated_action(self, task):
+        recent = (task.get("steps") or [])[-3:]
+        if len(recent) < 3:
+            return None
+        signatures = {(s.get("tool"), json.dumps(s.get("args") or {}, sort_keys=True)) for s in recent}
+        if len(signatures) != 1:
+            return None
+        last = recent[-1]
+        result = last.get("result") or {}
+        detail = (
+            result.get("stdout") or result.get("content") or result.get("error") or result.get("stderr")
+            or json.dumps({k: v for k, v in result.items() if k != "ok"})[:300]
+        )
+        if result.get("ok"):
+            existing = [p for p in _create_file_paths(task.get("goal", "")) if os.path.exists(p)]
+            if existing:
+                return "completed", f"Created and verified {', '.join(existing)}. Last result: {str(detail)[:300]}"
+            return "completed", f"Stopped after 3 identical successful {last.get('tool')} calls; last result: {str(detail)[:300]}"
+        return "failed", f"Stopped after 3 identical failed attempts of {last.get('tool')}: {str(detail)[:300]}"
+
     def _drive(self, task, preapproved=None):
         first = preapproved
         limit = task.get("max_steps") or MAX_STEPS
@@ -333,11 +391,35 @@ class AgentEngine:
                 pol = {"level": policy.CONFIRM, "reason": "approved by user"}
                 first = None
             else:
+                repeat = self._repeated_action(task)
+                if repeat:
+                    status, message = repeat
+                    if status == "completed" and task.get("backend_error"):
+                        message = f"Offline fallback used because the model backend failed ({task['backend_error']}). {message}"[:4000]
+                    self._finalize(task, status, message)
+                    return
                 decision = self.backend.next_action(task["goal"], list(task["history"]), TOOL_SCHEMAS)
                 thought = str(decision.get("thought", ""))[:500]
                 backend_name = decision.get("_backend", self.backend.describe().get("name", "unknown"))
+                fallback_error = decision.get("_fallback_error")
+                if fallback_error:
+                    with self._lock:
+                        changed = task.get("backend_error") != fallback_error
+                        task["backend_error"] = fallback_error
+                    if changed:
+                        self._emit("backend_fallback", {"error": fallback_error, "backend": backend_name}, task["id"])
+                if decision.get("failed"):
+                    self._finalize(task, "failed", str(decision.get("final") or "Agent could not complete the goal.")[:4000])
+                    return
                 if decision.get("final") is not None:
-                    self._finalize(task, "completed", str(decision["final"])[:4000])
+                    final = str(decision["final"])[:4000]
+                    issue = self._completion_issue(task, final)
+                    if issue:
+                        self._finalize(task, "failed", issue)
+                    else:
+                        if task.get("backend_error"):
+                            final = f"Offline fallback used because the model backend failed ({task['backend_error']}). {final}"[:4000]
+                        self._finalize(task, "completed", final)
                     return
                 tool = decision.get("tool")
                 args = decision.get("args") or {}

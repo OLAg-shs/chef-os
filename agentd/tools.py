@@ -39,7 +39,7 @@ TOOL_SCHEMAS = [
     {"name": "capture_screen", "description": "Capture the current desktop to PNG; returns path, size, dimensions, stddev/non_blank.", "args": {}},
     {"name": "read_ui_state", "description": "Inspect active window, focused app, processes, recent dmesg, mouse location.", "args": {}},
     {"name": "run_shell", "description": "Run a root shell command and capture stdout/stderr/exit code. cwd defaults to /root/chef-workspace and must stay in /root/chef-workspace or /tmp when provided.", "args": {"cmd": "string", "timeout": "seconds?"}},
-    {"name": "file_ops", "description": "Scoped file ops: list/read/write/patch/search.", "args": {"action": "list|read|write|patch|search", "path": "string", "content": "string?", "old": "string?", "new": "string?", "pattern": "string?"}},
+    {"name": "file_ops", "description": "Scoped file ops: list/read/write/patch/search. Use action=write to create or overwrite a file (path + content); action=read verifies it.", "args": {"action": "list|read|write|patch|search", "path": "string", "content": "string?", "old": "string?", "new": "string?", "pattern": "string?"}},
     {"name": "input_mouse", "description": "Move/click the pointer with xdotool (absolute coordinates).", "args": {"x": "int", "y": "int", "action": "move|click|doubleclick|mousedown|mouseup", "button": "1|2|3"}},
     {"name": "input_keyboard", "description": "Type text or press key combos with xdotool.", "args": {"text": "string?", "keys": "string?"}},
     {"name": "service_ctl", "description": "Query/control a service (OpenRC/systemctl/init.d if present).", "args": {"unit": "string", "action": "status|start|stop|restart|reload|enable|disable"}},
@@ -282,7 +282,8 @@ class AgentTools:
 
     def file_ops(self, args):
         args = args or {}
-        action = str(args.get("action", "read"))
+        action = str(args.get("action", "read")).strip().lower()
+        action = {"create": "write", "save": "write"}.get(action, action)
         path = self._resolve_path(args.get("path", self.workspace))
         if action in ("read", "list", "search") and policy.is_credential_path(path):
             return {"ok": False, "error": "blocked by policy: credential path access"}

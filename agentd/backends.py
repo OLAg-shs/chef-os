@@ -16,12 +16,20 @@ SYSTEM_PROMPT = (
     "You perceive the screen and act through tools with full root access. "
     "Reply with exactly one JSON object and no markdown. Either "
     '{"thought":"...","tool":"<name>","args":{...}} or {"thought":"...","final":"..."}. '
-    "Never invent tool results. Prefer the smallest safe action. "
+    "Never invent tool results. Never claim an action succeeded unless a tool observation shows ok:true. "
+    "If a tool returns ok:false, read the error, change the arguments, and try again; do not repeat the same failing call. "
+    "Prefer the smallest safe action. "
     "For run_shell omit cwd (it defaults to /root/chef-workspace; never use / or /etc as cwd); "
     "use run_shell for system inspection such as uname -a, free -m, df -h, uptime, cat /proc/stat. "
-    "For file_ops write/patch keep paths inside /root/chef-workspace or /tmp. "
+    "file_ops action must be exactly one of list|read|write|patch|search. To create or save a file use "
+    '{"action":"write","path":"/root/chef-workspace/<name>","content":"..."}; to verify it use '
+    '{"action":"read","path":"..."} or run_shell "cat <path>". Never use action "create". '
+    "Keep file_ops write/patch paths inside /root/chef-workspace or /tmp. "
+    "Only use capture_screen when the goal explicitly asks for a screenshot or visual inspection; "
+    "do not capture the screen to verify a text file. "
     "When asked to continue building the OS, actually inspect the system, write or patch files in "
     "/root/chef-workspace with file_ops, verify them with run_shell, and capture a screenshot. "
+    "Example: write a file then read it back before returning a final answer. "
     "Tools: " + json.dumps(TOOL_SCHEMAS)
 )
 
@@ -83,6 +91,37 @@ def _history_text(history):
     return "\n".join(lines) or "(none)"
 
 
+_FILE_CREATE_RE = re.compile(r"\b(create|write|save|make|touch)\b", re.I)
+_FILE_PATH_RE = re.compile(r"(/root/chef-workspace/[^\s'\"`;,]+|/tmp/[^\s'\"`;,]+)")
+
+
+def _heuristic_file_request(goal):
+    """Extract (path, content) for simple create/write-file goals in the offline planner."""
+    if not _FILE_CREATE_RE.search(goal):
+        return None
+    if "file" not in goal.lower() and not _FILE_PATH_RE.search(goal):
+        return None
+    match = _FILE_PATH_RE.search(goal)
+    if match:
+        path = match.group(1).rstrip(".)]")
+    else:
+        named = re.search(r"\b(?:named|called)\s+[\"']?([\w.-]+)", goal, re.I)
+        path = os.path.join("/root/chef-workspace", named.group(1)) if named else "/root/chef-workspace/agent-created.txt"
+    if not (path.startswith("/root/chef-workspace/") or path.startswith("/tmp/")):
+        return None
+    content = "Chef OS agent created this file.\n"
+    km = re.search(
+        r"\b(?:containing|with content|with the text|with text|that says|saying)\s+(?:exactly\s+)?(?:the\s+text\s+)?(.{1,300})",
+        goal, re.I,
+    )
+    if km:
+        raw = re.split(r"[.,;]?\s+(?:and\s+)?(?:then\s+)?(?:read|verify|check|tell|show|print|confirm)\b", km.group(1), maxsplit=1, flags=re.I)[0]
+        content = raw.strip().strip("\"'`").rstrip(".").strip()
+    elif "empty" in goal.lower():
+        content = ""
+    return path, content
+
+
 class HeuristicBackend:
     """Deterministic planner used when no model server is reachable or configured."""
 
@@ -100,7 +139,9 @@ class HeuristicBackend:
             res = last.get("result") or {}
             if res.get("ok") and res.get("stdout"):
                 detail = res["stdout"].strip()
-            elif res.get("ok") and res.get("path"):
+            elif res.get("ok") and res.get("content") is not None:
+                detail = f"{res.get('path', '')}: {res['content']}".strip()
+            elif res.get("ok") and res.get("path") and res.get("width") and res.get("height"):
                 detail = f"screenshot {res.get('path')} ({res.get('width')}x{res.get('height')}, non_blank={res.get('non_blank')})"
             elif res.get("ok"):
                 detail = json.dumps({k: v for k, v in res.items() if k not in ("ok", "dmesg_tail", "processes")})[:1000]
@@ -146,6 +187,33 @@ class HeuristicBackend:
                     "final": "Built the next Chef OS iteration: collected kernel/memory/disk baseline, wrote "
                              "/root/chef-workspace/os-build/PLAN.md, verified it, and captured a screenshot."}
 
+        file_req = _heuristic_file_request(goal)
+        if file_req:
+            path, content = file_req
+
+            def file_step(action, ok=True):
+                return any(
+                    s.get("tool") == "file_ops"
+                    and str((s.get("args") or {}).get("action", "")).lower() == action
+                    and (s.get("args") or {}).get("path") == path
+                    and bool((s.get("result") or {}).get("ok")) is ok
+                    for s in history
+                )
+
+            if not file_step("write"):
+                if file_step("write", ok=False):
+                    return {"thought": "file write failed", "final": f"Could not create {path}; the write tool reported an error.", "failed": True}
+                return {"thought": f"Creating {path} with the requested content.",
+                        "tool": "file_ops",
+                        "args": {"action": "write", "path": path, "content": content}}
+            if not file_step("read"):
+                if file_step("read", ok=False):
+                    return {"thought": "verification read failed", "final": f"Created {path} but could not read it back to verify.", "failed": True}
+                return {"thought": f"Reading {path} back to verify its contents.",
+                        "tool": "file_ops",
+                        "args": {"action": "read", "path": path}}
+            return final_from_last(f"Created and verified {path}.")
+
         wants_terminal = any(w in g for w in ("open terminal", "launch terminal", "start terminal"))
         wants_disk = any(w in g for w in ("disk", "space", "storage", "filesystem", "df "))
         wants_status = any(w in g for w in ("system status", "cpu", "memory", "ram", "load", "uptime"))
@@ -182,11 +250,37 @@ class HeuristicBackend:
             return {"thought": "Capturing the live screen for inspection.",
                     "tool": "capture_screen",
                     "args": {}}
-        if not history:
-            return {"thought": "Collecting basic system identity and uptime.",
-                    "tool": "run_shell",
-                    "args": {"cmd": "uname -a; uptime"}}
-        return final_from_last()
+        wants_list = any(w in g for w in (
+            "file path", "file paths", "list files", "list the files", "show files",
+            "show me the files", "show the files", "what files", "list workspace",
+            "workspace files", "ls ",
+        ))
+        if wants_list and not has("file_ops", lambda a: str(a.get("action", "")).lower() == "list"):
+            return {"thought": "Listing files in the agent workspace.",
+                    "tool": "file_ops",
+                    "args": {"action": "list"}}
+        read_path = _FILE_PATH_RE.search(goal)
+        wants_read = bool(read_path) and not _FILE_CREATE_RE.search(goal) and any(
+            w in g for w in ("read", "show me", "show the", "cat ", "content", "display")
+        )
+        if wants_read and not has("file_ops", lambda a: str(a.get("action", "")).lower() == "read" and a.get("path") == read_path.group(1).rstrip(".)]")):
+            path = read_path.group(1).rstrip(".)]")
+            return {"thought": f"Reading {path} from the workspace.",
+                    "tool": "file_ops",
+                    "args": {"action": "read", "path": path}}
+        if history:
+            return final_from_last()
+        return {
+            "thought": "Goal is not supported by the offline heuristic planner.",
+            "final": (
+                "Offline planner could not perform this goal: no model backend is reachable and the "
+                "built-in planner only handles system status/disk, screenshots, terminal, mouse/keyboard, "
+                "workspace file create/read/list, and OS build/continue. Nothing was executed. Start "
+                "Ollama on the host, expose it to the guest (QEMU relay 10.0.2.100:11434 or CHEF_OLLAMA_URL), "
+                "and retry."
+            ),
+            "failed": True,
+        }
 
     def describe(self):
         return {"name": self.name, "model": None, "endpoint": None, "fallback": None}
@@ -200,6 +294,7 @@ class OllamaBackend:
         self.configured_model = model or os.environ.get("CHEF_MODEL") or ""
         self.model = self.configured_model or "auto"
         self.name = "ollama"
+        self.last_error = None
         self._model_resolved = False
         self._model_lock = threading.Lock()
         self.timeout = MODEL_TIMEOUT
@@ -213,9 +308,11 @@ class OllamaBackend:
             if self._model_resolved:
                 return self.model
         chosen = self.configured_model
+        resolved = False
         try:
             with urllib.request.urlopen(self.url + "/api/tags", timeout=3) as resp:
                 tags = json.loads(resp.read().decode("utf-8"))
+            resolved = True
             names = [str(m.get("name") or m.get("model") or "") for m in tags.get("models", []) if isinstance(m, dict)]
             names = [n for n in names if n]
             if chosen and names and chosen not in names:
@@ -237,7 +334,7 @@ class OllamaBackend:
                 chosen = "qwen2.5:3b"
         with self._model_lock:
             self.model = chosen
-            self._model_resolved = True
+            self._model_resolved = resolved
         return chosen
 
     def _call(self, goal, history):
@@ -279,14 +376,20 @@ class OllamaBackend:
         try:
             action = _call_with_retry(lambda: self._call(goal, history))
             action["_backend"] = self.name
+            self.last_error = None
             return action
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
             action = self.fallback.next_action(goal, history, tool_schemas)
             action["_backend"] = "heuristic-fallback"
+            action["_fallback_error"] = self.last_error
             return action
 
     def describe(self):
-        return {"name": "auto", "model": self.model, "endpoint": self.url, "fallback": "heuristic"}
+        out = {"name": "auto", "model": self.model, "endpoint": self.url, "fallback": "heuristic"}
+        if self.last_error:
+            out["last_error"] = self.last_error
+        return out
 
 
 class OpenAIBackend:
@@ -299,6 +402,7 @@ class OpenAIBackend:
         self.api_key = api_key if api_key is not None else os.environ.get("CHEF_OPENAI_API_KEY", "")
         self.model = model or os.environ.get("CHEF_OPENAI_MODEL") or os.environ.get("CHEF_MODEL") or "local-model"
         self.name = "openai-compatible"
+        self.last_error = None
 
     def _call(self, goal, history):
         prompt = (
@@ -332,14 +436,20 @@ class OpenAIBackend:
         try:
             action = _call_with_retry(lambda: self._call(goal, history))
             action["_backend"] = self.name
+            self.last_error = None
             return action
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
             action = self.fallback.next_action(goal, history, tool_schemas)
             action["_backend"] = "heuristic-fallback"
+            action["_fallback_error"] = self.last_error
             return action
 
     def describe(self):
-        return {"name": self.name, "model": self.model, "endpoint": self.base, "fallback": "heuristic"}
+        out = {"name": self.name, "model": self.model, "endpoint": self.base, "fallback": "heuristic"}
+        if self.last_error:
+            out["last_error"] = self.last_error
+        return out
 
 
 def build_backend():

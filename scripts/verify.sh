@@ -169,6 +169,28 @@ assert "screenshot" in (t.get("result") or "").lower(), t.get("result")
 PY
 PASS=$((PASS + 1))
 
+log "checking agent creates and verifies a requested file"
+bash "$CTL" --serial "$SERIAL_LOG" goal "Create a file at /root/chef-workspace/agent-filecheck.txt containing exactly the text chef-file-ok, then read it back to verify." --wait 30 >"$OUT_DIR/goal-file.json" \
+  || fail "file creation goal did not complete"
+python3 - "$OUT_DIR/goal-file.json" <<'EOF' || fail "file creation goal assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t
+assert t.get("steps_count", 0) >= 2, t.get("steps_count")
+assert "agent-filecheck.txt" in (t.get("result") or ""), t.get("result")
+print(f"[verify] file goal completed in {t.get('steps_count')} steps: {t.get('result','')[:120]}")
+EOF
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"read","path":"/root/chef-workspace/agent-filecheck.txt"}' >"$OUT_DIR/file-check.json" \
+  || fail "agent-created file missing"
+python3 - "$OUT_DIR/file-check.json" <<'EOF' || fail "agent-created file content assertion failed"
+import json, sys
+r = json.load(open(sys.argv[1])).get("result") or {}
+assert r.get("ok"), r
+assert (r.get("content") or "").strip() == "chef-file-ok", r
+print("[verify] agent-created file present with verified content")
+EOF
+PASS=$((PASS + 1))
+
 log "building/continuing the OS and autopilot toggle probes"
 bash "$CTL" --serial "$SERIAL_LOG" goal "Continue building Chef OS: inspect kernel, memory and disk, write the next OS build plan in /root/chef-workspace/os-build/PLAN.md, verify it, and take a screenshot." --wait 60 >"$OUT_DIR/goal-build.json" \
   || fail "build/continue goal did not complete"
