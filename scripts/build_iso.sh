@@ -21,17 +21,17 @@ cp "$ROOT_DIR/build/chef-kernel.elf" "$ISO_ROOT/boot/chef-kernel.elf"
 cp "$ROOT_DIR/boot/limine.conf" "$ISO_ROOT/boot/limine.conf"
 
 # 3. Copy Limine Bootloader binaries
-cp ${LIMINE_DIR}/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/BOOTX64.EFI"
-cp ${LIMINE_DIR}/limine-bios-cd.bin "$ISO_ROOT/boot/"
-cp ${LIMINE_DIR}/limine-bios.sys "$ISO_ROOT/boot/"
-cp ${LIMINE_DIR}/limine-uefi-cd.bin "$ISO_ROOT/boot/"
+cp "${LIMINE_DIR}/BOOTX64.EFI" "$ISO_ROOT/EFI/BOOT/BOOTX64.EFI"
+cp "${LIMINE_DIR}/limine-bios-cd.bin" "$ISO_ROOT/boot/"
+cp "${LIMINE_DIR}/limine-bios.sys" "$ISO_ROOT/boot/"
+cp "${LIMINE_DIR}/limine-uefi-cd.bin" "$ISO_ROOT/boot/"
 
 # 4. Create EFI partition image using mtools
 EFI_IMG="$ROOT_DIR/build/efi.img"
 dd if=/dev/zero of="$EFI_IMG" bs=512 count=8192 status=none
 mformat -i "$EFI_IMG" -F ::
 mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT
-mcopy -i "$EFI_IMG" ${LIMINE_DIR}/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$EFI_IMG" "${LIMINE_DIR}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 cp "$EFI_IMG" "$ISO_ROOT/boot/efi.img"
 
 # 5. Generate Hybrid ISO with xorriso
