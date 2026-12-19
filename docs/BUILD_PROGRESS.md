@@ -21,11 +21,11 @@
 | **G7** | Hardware Abstraction & Driver Layer | **GREEN** | Current Commit | 2026-09-03 |
 | **G8** | Filesystem & Storage Model | **GREEN** | Current Commit | 2026-09-03 |
 | **G9** | Init System & Service Manager | **GREEN** | Current Commit | 2026-09-03 |
-| **G10** | Core Userland & Shell Utilities | PENDING | - | - |
-| **G11** | Security & Process Isolation Model | PENDING | - | - |
-| **G12** | Networking & Audio Services | PENDING | - | - |
-| **G13** | Framebuffer Graphics Foundation | PENDING | - | - |
-| **G14** | Native Compositor & Window System | PENDING | - | - |
+| **G10** | Core Userland & Shell Utilities | **GREEN** | `BUILD_LOG.md` 2026-09-03 | 2026-09-03 |
+| **G11** | Security & Process Isolation Model | **GREEN** | `BUILD_LOG.md` 2026-09-03 | 2026-09-03 |
+| **G12** | Networking & Audio Services | **GREEN** | `BUILD_LOG.md` 2026-09-03 | 2026-09-03 |
+| **G13** | Framebuffer Graphics Foundation | **GREEN** | `BUILD_LOG.md` 2026-09-03 | 2026-09-03 |
+| **G14** | Native Compositor & Window System | **GREEN** | `BUILD_LOG.md` 2026-09-03 | 2026-09-03 |
 | **G15** | Native Chef Shell & Surface Manager | PENDING | - | - |
 | **G16** | Central Design System & Theme Engine | PENDING | - | - |
 | **G17** | Left Vertical Dock, Launcher & Real App Icons | PENDING | - | - |

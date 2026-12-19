@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ISO_PATH="$ROOT_DIR/dist/chef-os.iso"
 
-OVMF_PATH="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+OVMF_PATH="${OVMF_PATH:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 if [ ! -f "$OVMF_PATH" ]; then
     OVMF_PATH="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 fi
