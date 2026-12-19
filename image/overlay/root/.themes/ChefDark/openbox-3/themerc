@@ -1,0 +1,68 @@
+# ChefDark openbox theme (minimal high-contrast dark)
+border.width: 1
+padding.width: 3
+padding.height: 2
+window.handle.width: 2
+window.client.padding.width: 0
+window.*.border.color: #2a3441
+
+window.active.title.bg: solid flat
+window.active.title.bg.color: #1c2430
+window.active.title.separator.color: #2a3441
+window.active.label.bg: parentrelative
+window.active.label.text.color: #e6edf3
+window.active.label.text.font: shadow=n
+window.active.button.*.bg: flat solid border
+window.active.button.*.bg.color: #1c2430
+window.active.button.*.bg.border.color: #2a3441
+window.active.button.*.image.color: #c9d4e3
+window.active.button.hover.bg.color: #2a3441
+window.active.button.hover.bg.border.color: #3a4658
+window.active.button.hover.image.color: #ffffff
+window.active.button.pressed.bg.color: #3a4658
+window.active.button.pressed.image.color: #ffffff
+
+window.inactive.title.bg: solid flat
+window.inactive.title.bg.color: #12171f
+window.inactive.title.separator.color: #1f2733
+window.inactive.label.bg: parentrelative
+window.inactive.label.text.color: #7d899b
+window.inactive.label.text.font: shadow=n
+window.inactive.button.*.bg: flat solid border
+window.inactive.button.*.bg.color: #12171f
+window.inactive.button.*.bg.border.color: #1f2733
+window.inactive.button.*.image.color: #566173
+
+window.*.handle.bg: solid flat
+window.*.handle.bg.color: #12171f
+window.*.grip.bg: solid flat
+window.*.grip.bg.color: #12171f
+
+menu.border.color: #2a3441
+menu.border.width: 1
+menu.title.bg: solid flat
+menu.title.bg.color: #1c2430
+menu.title.text.color: #e6edf3
+menu.items.bg: solid flat
+menu.items.bg.color: #161b22
+menu.items.text.color: #e6edf3
+menu.items.disabled.text.color: #566173
+menu.items.active.bg: solid flat
+menu.items.active.bg.color: #2a3441
+menu.items.active.text.color: #ffffff
+menu.separator.width: 1
+menu.separator.padding.width: 0
+menu.separator.padding.height: 3
+menu.separator.color: #2a3441
+
+osd.bg: solid flat
+osd.bg.color: #161b22
+osd.border.width: 1
+osd.border.color: #2a3441
+osd.active.label.bg: parentrelative
+osd.active.label.text.color: #e6edf3
+osd.inactive.label.text.color: #7d899b
+osd.hilight.bg: solid flat
+osd.hilight.bg.color: #2a3441
+osd.unhilight.bg: solid flat
+osd.unhilight.bg.color: #161b22

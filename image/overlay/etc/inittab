@@ -1,0 +1,6 @@
+# BusyBox init: live root session on tty1, root serial shell on ttyS0 (live single-user image).
+::sysinit:/etc/init.d/rcS
+tty1::respawn:/usr/local/bin/chef-session
+ttyS0::respawn:/bin/sh -l
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

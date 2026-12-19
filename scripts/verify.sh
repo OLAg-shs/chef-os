@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# End-to-end check: build ISO, boot headless in QEMU, confirm compositor + agent,
+# capture a non-blank screenshot, inject mouse/keyboard, and run a goal to completion.
+set -euo pipefail
+umask 077
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="$ROOT_DIR/build/verify"
+SERIAL_LOG="$OUT_DIR/serial.log"
+PORT="${QEMU_HTTP_PORT:-18787}"
+BOOT_TIMEOUT="${VERIFY_BOOT_TIMEOUT:-300}"
+CTL="$ROOT_DIR/scripts/agent_ctl.sh"
+QEMU_PID=""
+PASS=0
+
+log()  { echo "[verify] $*"; }
+fail() {
+  echo "[verify] FAIL: $*" >&2
+  echo "----- serial tail -----" >&2
+  [ -f "$SERIAL_LOG" ] && tail -n 60 "$SERIAL_LOG" >&2 || true
+  exit 1
+}
+cleanup() {
+  if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$QEMU_PID" 2>/dev/null || break
+      sleep 0.25
+    done
+    kill -9 "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$OUT_DIR"
+chmod 700 "$OUT_DIR"
+if [ "${VERIFY_SKIP_BUILD:-0}" != "1" ] || [ ! -f "$ROOT_DIR/dist/chef-os.iso" ]; then
+  log "building ISO"
+  bash "$ROOT_DIR/scripts/build_iso.sh"
+fi
+
+rm -f "$SERIAL_LOG" "$OUT_DIR/screenshot.png" "$OUT_DIR/qemu.log" "$OUT_DIR"/*.json
+export QEMU_DISPLAY=none
+export QEMU_HTTP_PORT="$PORT"
+export CHEF_AGENT_PORT="$PORT"
+export QEMU_SERIAL_LOG="$SERIAL_LOG"
+export QEMU_ACCEL="${QEMU_ACCEL:-tcg}"
+
+log "booting QEMU (TCG unless KVM available) on HTTP port $PORT"
+bash "$ROOT_DIR/scripts/run_qemu.sh" >"$OUT_DIR/qemu.log" 2>&1 &
+QEMU_PID=$!
+
+# Wait for guest initramfs + userspace + session markers on serial.
+log "waiting up to ${BOOT_TIMEOUT}s for guest session readiness"
+deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
+ready=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    fail "QEMU exited before session became ready"
+  fi
+  if [ -f "$SERIAL_LOG" ] && grep -q "SESSION_READY" "$SERIAL_LOG" 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$ready" -eq 1 ] || fail "timed out waiting for SESSION_READY"
+grep -q "Xorg ready on :0" "$SERIAL_LOG" || fail "Xorg readiness marker missing"
+grep -q "CHEF_AGENT_HTTP_TOKEN=" "$SERIAL_LOG" || fail "agent HTTP token not announced on serial"
+log "guest serial reported boot + Xorg + session ready"
+
+log "checking chef-agentd health"
+bash "$CTL" --serial "$SERIAL_LOG" wait --timeout 90 >/dev/null || fail "chef-agentd health check failed"
+bash "$CTL" --serial "$SERIAL_LOG" health >"$OUT_DIR/health.json" || fail "health endpoint unhealthy"
+PASS=$((PASS + 1))
+
+log "checking compositor, dashboard window and input stack"
+bash "$CTL" --serial "$SERIAL_LOG" ui-state >"$OUT_DIR/ui-state.json" || fail "read_ui_state failed"
+python3 - "$OUT_DIR/ui-state.json" <<'PY' || fail "UI/compositor assertion failed"
+import json, sys
+s = json.load(open(sys.argv[1]))
+wins = " | ".join(w.get("title", "") for w in s.get("windows") or [])
+comms = {p.get("comm", "") for p in s.get("processes") or []}
+assert s.get("ok"), s
+assert "Chef OS" in wins, f"dashboard window missing: {wins!r}"
+for want in ("Xorg", "openbox", "tint2"):
+    assert want in comms, f"process {want} not running: {sorted(comms)}"
+print(f"[verify] windows: {wins}")
+PY
+PASS=$((PASS + 1))
+
+log "capturing live screenshot and asserting non-blank"
+bash "$CTL" --serial "$SERIAL_LOG" capture >"$OUT_DIR/capture.json" || fail "capture_screen reported blank/failure"
+bash "$CTL" --serial "$SERIAL_LOG" screenshot "$OUT_DIR/screenshot.png" >"$OUT_DIR/screenshot.json" || fail "screenshot download failed"
+python3 - "$OUT_DIR/capture.json" "$OUT_DIR/screenshot.png" <<'PY' || fail "screenshot assertion failed"
+import json, os, struct, sys
+res = json.load(open(sys.argv[1])).get("result") or {}
+png = open(sys.argv[2], "rb").read()
+assert png[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+w, h = struct.unpack(">II", png[16:24])
+assert w >= 800 and h >= 600, f"unexpected dimensions {w}x{h}"
+assert res.get("non_blank") is True, f"guest reports blank: {res}"
+assert res.get("width") == w and res.get("height") == h, "dimension mismatch"
+assert len(png) > 10000, f"png too small: {len(png)}"
+print(f"[verify] screenshot {w}x{h}, {len(png)} bytes, stddev={res.get('stddev')}")
+PY
+PASS=$((PASS + 1))
+
+log "injecting absolute mouse movement"
+bash "$CTL" --serial "$SERIAL_LOG" mouse 317 241 --action move >"$OUT_DIR/mouse.json" || fail "input_mouse failed"
+bash "$CTL" --serial "$SERIAL_LOG" ui-state >"$OUT_DIR/ui-state-mouse.json" || fail "read_ui_state after mouse failed"
+python3 - "$OUT_DIR/ui-state-mouse.json" <<'PY' || fail "pointer did not move to injected coordinates"
+import json, sys
+s = json.load(open(sys.argv[1]))
+m = s.get("mouse") or {}
+assert abs(m.get("x", -1) - 317) <= 2 and abs(m.get("y", -1) - 241) <= 2, f"mouse at {m}"
+print(f"[verify] pointer at ({m.get('x')}, {m.get('y')})")
+PY
+PASS=$((PASS + 1))
+
+log "injecting keyboard input through agent tool into a terminal"
+bash "$CTL" --serial "$SERIAL_LOG" goal "open terminal" --wait 30 >"$OUT_DIR/goal-open-terminal.json" || fail "open terminal goal failed"
+sleep 2
+# Make sure the xterm window has focus, then type a command via input_keyboard.
+bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"xdotool search --class XTerm windowactivate --sync"}' >/dev/null \
+  || fail "could not focus xterm"
+bash "$CTL" --serial "$SERIAL_LOG" keyboard --text 'echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt' >/dev/null \
+  || fail "input_keyboard type failed"
+bash "$CTL" --serial "$SERIAL_LOG" keyboard --keys 'Return' >/dev/null || fail "input_keyboard Return failed"
+sleep 2
+if ! bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"grep -q CHEFOS_KEY_INPUT_OK /root/chef-workspace/input_check.txt"}' >/dev/null; then
+  fail "typed command did not execute in focused terminal"
+fi
+PASS=$((PASS + 1))
+
+log "running test goals and asserting completion"
+bash "$CTL" --serial "$SERIAL_LOG" goal "Report system status with CPU, memory and uptime." --wait 40 >"$OUT_DIR/goal-status.json" \
+  || fail "status goal did not complete"
+python3 - "$OUT_DIR/goal-status.json" <<'PY' || fail "goal result assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t.get("status")
+assert "Linux" in (t.get("result") or ""), t.get("result")
+assert t.get("steps_count", 0) >= 1
+print(f"[verify] goal completed in {t.get('steps_count')} steps: {t.get('result','')[:120]}")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" goal "Take a screenshot of the screen." --wait 40 >"$OUT_DIR/goal-screenshot.json" \
+  || fail "screenshot goal did not complete"
+python3 - "$OUT_DIR/goal-screenshot.json" <<'PY' || fail "screenshot goal result assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t.get("status")
+assert "screenshot" in (t.get("result") or "").lower(), t.get("result")
+PY
+PASS=$((PASS + 1))
+
+log "checking policy gates (safe / confirm / blocked)"
+bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"df -h /"}' >"$OUT_DIR/policy-safe.json" || fail "safe command rejected"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"rm -rf /tmp/chef-verify-nonexistent"}' >"$OUT_DIR/policy-confirm.json" 2>&1; then
+  fail "confirm action ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-confirm.json" || fail "confirm action not gated by approval"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"rm -rf /"}' >"$OUT_DIR/policy-blocked.json" 2>&1; then
+  fail "blocked action was allowed"
+fi
+grep -q "blocked" "$OUT_DIR/policy-blocked.json" || fail "blocked action lacked policy error"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"find /tmp -delete"}' >"$OUT_DIR/policy-unlisted.json" 2>&1; then
+  fail "unlisted mutating shell command ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-unlisted.json" || fail "unlisted shell command not gated"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"cat /etc/./shadow"}' >"$OUT_DIR/policy-cred.json" 2>&1; then
+  fail "credential file read was allowed"
+fi
+grep -q "blocked" "$OUT_DIR/policy-cred.json" || fail "credential read lacked policy error"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"cat < /etc/./shadow"}' >"$OUT_DIR/policy-redirect-cred.json" 2>&1; then
+  fail "credential read through input redirection was allowed"
+fi
+grep -q "blocked" "$OUT_DIR/policy-redirect-cred.json" || fail "redirected credential read lacked policy error"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"cat < /etc/shad?w"}' >"$OUT_DIR/policy-redirect-glob.json" 2>&1; then
+  fail "glob-expanded input redirection ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-redirect-glob.json" || fail "glob-expanded input redirection not gated"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"PATH=/tmp cat /etc/passwd"}' >"$OUT_DIR/policy-env.json" 2>&1; then
+  fail "environment assignment ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-env.json" || fail "environment assignment not gated"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"cat shadow","cwd":"/etc"}' >"$OUT_DIR/policy-cwd.json" 2>&1; then
+  fail "shell working directory outside workspace ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-cwd.json" || fail "out-of-scope shell cwd not gated"
+if bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"cat /etc/shad?w"}' >"$OUT_DIR/policy-glob.json" 2>&1; then
+  fail "glob-expanded credential read ran without approval"
+fi
+grep -q "approval" "$OUT_DIR/policy-glob.json" || fail "glob-expanded shell command not gated"
+if bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"read","path":"/run/chef/agent.token"}' >"$OUT_DIR/policy-token-read.json" 2>&1; then
+  fail "agent token file was readable through file_ops"
+fi
+grep -q "blocked" "$OUT_DIR/policy-token-read.json" || fail "token path lacked policy block"
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"search","path":"/etc","pattern":"root:"}' >"$OUT_DIR/policy-search.json" \
+  || fail "non-credential search failed"
+if grep -q '/etc/shadow' "$OUT_DIR/policy-search.json"; then
+  fail "credential file leaked through recursive search"
+fi
+PASS=$((PASS + 1))
+
+log "checking SQLite replay history"
+bash "$CTL" --serial "$SERIAL_LOG" history --limit 20 >"$OUT_DIR/history.json" || fail "history endpoint failed"
+python3 - "$OUT_DIR/history.json" <<'PY' || fail "history assertion failed"
+import json, sys
+h = json.load(open(sys.argv[1]))
+tasks = h.get("tasks") or []
+assert h.get("ok") and tasks, h
+completed = [t for t in tasks if t.get("status") == "completed" and t.get("steps")]
+assert completed, "no completed task with steps in history"
+assert any(a.get("kind") == "screenshot" for t in completed for a in (t.get("artifacts") or [])), \
+    "screenshot artifact not recorded"
+print(f"[verify] history contains {len(tasks)} tasks, {len(completed)} completed with steps")
+PY
+PASS=$((PASS + 1))
+
+log "final state snapshot"
+bash "$CTL" --serial "$SERIAL_LOG" state >"$OUT_DIR/state.json" || fail "state snapshot failed"
+log "ALL CHECKS PASSED (${PASS} groups); artifacts in $OUT_DIR"
+echo "VERIFY PASS"

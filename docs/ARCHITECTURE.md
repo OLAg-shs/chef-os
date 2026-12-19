@@ -1,103 +1,229 @@
-# Chef OS Architecture Blueprint (V1.0)
+# Chef OS Architecture
 
-## 1. System Vision & Layer Model
+Chef OS is a reproducible x86_64 live Linux image with an agent runtime and desktop UI. This document covers the build pipeline, boot flow, runtime services, agent API, policy model, trust model, and VirtualBox/QEMU usage.
 
-Chef OS is built as an independent, monolithic modular micro-core operating system designed from scratch for x86_64 platforms.
+## 1. Build pipeline
+
+| Target | Script | Output |
+| --- | --- | --- |
+| `make rootfs` | `scripts/build_rootfs.sh` | `build/rootfs` (Alpine rootfs), `build/kernel/vmlinuz-lts`, `build/module-files.txt`, `build/.rootfs-ready` |
+| `make iso` | `scripts/build_iso.sh` | `dist/chef-os.iso`, `build/rootfs.sfs`, `build/initramfs-lts`, `build/iso_root` |
+| `make run-qemu` | `scripts/run_qemu.sh` | boots ISO in QEMU, serial to `build/qemu-serial.log` |
+| `make verify` | `scripts/verify.sh` | boots headless + runs assertions, artifacts in `build/verify/` |
+| `make clean` | Makefile | removes `build/` and `dist/` |
+
+### Rootfs (`scripts/build_rootfs.sh`)
+
+- Downloads fixed bootstrap artifacts (`alpine-minirootfs-3.21.9-x86_64.tar.gz`, `apk-tools-static-2.14.14-r0.apk`) into `build/cache/` if missing, verifies pinned SHA-256 checksums, and installs packages with APK repository/package signature verification enabled (the Alpine signing keys from the minirootfs are used; no `--allow-untrusted`).
+- Installs a fixed package set with user-space `apk.static --root build/rootfs --no-scripts` from Alpine `v3.21` main/community: `python3`, `python3-tkinter`, `eudev`, `linux-lts`, `xorg-server`, `xf86-input-libinput`, `xf86-video-vmware`, `xinit`, `openbox`, `xterm`, `xdotool`, `xrandr`, `xsetroot`, `tint2`, `scrot`, `feh`, `font-dejavu`, `font-misc-misc`, `xkeyboard-config`, `imagemagick`.
+- Decompresses kernel modules (`.ko.gz` -> `.ko`), runs `depmod`, then prunes the module tree to the dependency closure of `FEATURE_MODULES` (QEMU/VirtualBox display, USB/PS2 input, virtio/e1000 NIC + `af_packet`, ISO loop/SquashFS/overlay storage). 53 modules remain (~14 MB instead of ~440 MB).
+- Copies `vmlinuz-lts` and kernel config to `build/kernel/`, removes `/boot` and caches from the rootfs, and caches the result. Set `FORCE_ROOTFS=1` to rebuild from scratch. A fresh build takes ~6 minutes on this server; cached builds are instant.
+
+### ISO (`scripts/build_iso.sh`)
+
+1. Copies `image/overlay/` (init scripts, session launcher, Openbox dark theme/rc, UI/daemon wrappers) into the rootfs.
+2. Installs `agentd/*.py` to `/usr/local/lib/chef-agent/agentd/` and `ui/*.py` to `/usr/local/lib/chef-os/`.
+3. Builds `build/rootfs.sfs` with `mksquashfs -comp zstd -Xcompression-level 3 -all-root -no-xattrs -repro-time 0`.
+4. Builds `build/initramfs-lts`: BusyBox, musl loader/libc, `/init`, and the pruned module tree, packed with sorted `cpio --format=newc` and `gzip -9 -n` for reproducible ordering.
+5. Assembles `build/iso_root` with kernel, initramfs, `chef/rootfs.sfs`, `boot/limine.conf`, Limine BIOS/UEFI images, and an EFI FAT image containing `EFI/BOOT/BOOTX64.EFI`.
+6. Writes a hybrid ISO with `xorriso -as mkisofs`: El Torito BIOS (`limine-bios-cd.bin` + `limine-bios.sys`) + UEFI boot image (`limine-uefi-cd.bin` from the FAT image) + protective MBR.
+
+Limine (`image/limine.conf`) defaults to the single entry with `protocol: linux`, kernel `boot():/boot/vmlinuz-lts`, module `boot():/boot/initramfs-lts`, and cmdline:
 
 ```
-+=========================================================================+
-|                       CHEF OS DESKTOP ENVIRONMENT                       |
-|   - Left Vertical Dock (12 modules, dynamic running app indicators)     |
-|   - Native Dynamic Workspaces (Main, Coding, Research, Media + runtime) |
-|   - Floating Popovers (Volume, Wi-Fi, Time, Power) with Spring Easing   |
-|   - Real Audio-Reactive Waveform Visualizer                             |
-|   - Central Design System (Cream, Dark, Olive, Rose, Midnight)          |
-+=========================================================================+
-|                       COMPOSITOR & WINDOW MANAGER                       |
-|   - Native Double-Buffered Surface Compositor                           |
-|   - Dirty-Rectangle Damage Tracking & Alpha Blending                    |
-|   - Window Lifecycle & Focus Management                                 |
-|   - Application Identity (`Ctrl+W` passed through, `Super+W` window)    |
-+=========================================================================+
-|                        SYSTEM DAEMONS & IPC                             |
-|   - PID 1 Init Engine (`system/init`)                                   |
-|   - Sound Server (`system/soundd`) with PCM Circular Mixer              |
-|   - Network Daemon (`system/netd`) with Interface / DNS State           |
-|   - Notification Manager (`system/notifyd`)                             |
-|   - Settings & Theme Synchronization Service                            |
-+=========================================================================+
-|                         CHEF OS USERLAND (Ring 3)                       |
-|   - Native POSIX-aligned C Runtime (`lib/libchef`)                      |
-|   - Interactive CLI Shell (`user/chefsh`)                               |
-|   - Core Utilities (`ls`, `cat`, `ps`, `kill`, `top`, `cheffetch`)      |
-+=========================================================================+
-|                         CHEF OS KERNEL (Ring 0)                         |
-|   - Higher-Half x86_64 Kernel (0xFFFFFFFF80000000)                      |
-|   - Physical Memory Manager (Bitmap Page Allocator)                     |
-|   - Virtual Memory Manager (4-Level Paging PML4 + HHDM Direct Map)      |
-|   - Kernel Heap Allocator (`kmalloc` / `kfree` slab + freelist)         |
-|   - Interrupts & Exceptions (IDT, GDT, TSS, ISRs, LAPIC, IOAPIC)        |
-|   - Preemptive Multi-threading Scheduler & Context Switching            |
-|   - Syscall ABI (`syscall` / `sysret` via System V Registers)           |
-|   - Virtual Filesystem (VFS) & Initial RAMDisk (ChefRD / USTAR)         |
-|   - Framebuffer Subsystem (UEFI GOP 32-bit Linear Framebuffer)          |
-|   - Input Subsystem (PS/2 Keyboard & Mouse packet decoding)             |
-|   - Driver Framework (PCI Enumeration, Serial COM1/2, Storage)          |
-+=========================================================================+
-|                         FIRMWARE & BOOTLOADER                           |
-|   - UEFI 64-bit Firmware Entry via Limine Boot Protocol v2              |
-|   - Hardware Memory Map & Framebuffer Hand-off                          |
-+=========================================================================+
+console=tty0 console=ttyS0,115200 loglevel=4 chef.agent_http=0.0.0.0:8787
 ```
 
----
+`chef.agent_http=` is parsed by `chef-session` to choose the agent HTTP bind; it is present so QEMU/VirtualBox port-forwarding reaches guest port 8787. Without it, `chef-agentd` defaults to `127.0.0.1:8787`.
 
-## 2. Core Subsystem Specifications
+## 2. Boot flow
 
-### 2.1 Boot Protocol & Memory Layout
-- **Firmware Target:** UEFI 64-bit (with BIOS compatibility).
-- **Boot Protocol:** Limine Boot Protocol v2 (High-Half Direct Mapping HHDM, Framebuffer GOP, Memory Map, ACPI RSDP).
-- **Virtual Memory Map:**
-  - `0x0000000000000000 – 0x00007FFFFFFFFFFF` (0–128 TB): Userspace address space (ELF binaries loaded at `0x400000`, user heap, user stack below `0x00007FFFFFFFF000`).
-  - `0xFFFF800000000000 – 0xFFFF807FFFFFFFFF` (+0 to +128 TB): HHDM (Higher-Half Direct Map of all physical RAM).
-  - `0xFFFFFFFF80000000 – 0xFFFFFFFFFFFFFFFF` (-2 GB): Kernel code, data, BSS, and kernel heap.
+```
+Limine (BIOS or UEFI)
+  -> vmlinuz-lts + initramfs-lts
+  -> /init (BusyBox sh):
+       mount proc, sysfs, devtmpfs
+       modprobe storage/loop/iso9660/squashfs/overlay modules
+       locate a block device whose ISO contains /chef/rootfs.sfs (sr0, etc.)
+       losetup /dev/loop0 rootfs.sfs; mount -t squashfs -> /lower
+       tmpfs /run (2G) with upper/work dirs; mount -t overlay -> /newroot
+       move proc/sys/dev/run/cdrom/lower into /newroot
+       switch_root /newroot /sbin/init
+  -> BusyBox init (/etc/inittab):
+       ::sysinit: /etc/init.d/rcS
+       tty1: respawn /usr/local/bin/chef-session   (auto root desktop session)
+       ttyS0: respawn /bin/sh -l                   (serial root shell for debug)
+  -> rcS:
+       hostname chef-os, tmpfs /tmp, devpts, udevd + udevadm trigger
+       explicit modprobe: DRM drivers (bochs, vmwgfx, vboxvideo, virtio-gpu,
+       simpledrm), evdev/psmouse/usbhid/hid-generic/hid-multitouch,
+       e1000/e1000e/virtio-net/af_packet
+       ifconfig lo up; find first non-lo iface; start udhcpc with
+       /usr/local/bin/udhcpc.script
+       echo CHEF_OS_BOOT_READY userspace=alpine linux=<ver>
+  -> chef-session:
+       Xorg :0 -ac -nolisten tcp vt1 (modesetting + libinput, logs in /run/chef/)
+       wait for /tmp/.X11-unix/X0; xsetroot #0e1116
+       openbox with /root/.config/openbox/rc.xml + ChefDark theme
+       chef-agentd (UDS + HTTP + token file + serial announce)
+       tint2 dark bottom panel
+       chef-ui (Tkinter dashboard)
+       echo CHEF_OS: SESSION_READY display=:0 ...
+```
 
-### 2.2 Memory Management
-- **Physical Memory Manager (PMM):** High-speed bitmap allocator tracking 4KB physical page frames. Automatically initializes from UEFI memory map entries (ignoring reserved/ACPI regions and reclaiming bootloader reclaimable memory).
-- **Virtual Memory Manager (VMM):** 4-level x86_64 paging (PML4 -> PDPT -> PD -> PT). Recursive mapping / HHDM-based page table manipulation. Supports 4KB standard pages and 2MB large pages.
-- **Kernel Heap:** Slab allocator for fixed-size kernel structs (threads, processes, file descriptors) + freelist bucket allocator for dynamic `kmalloc`/`kfree`.
+All writes go to the tmpfs overlay upperdir; the SquashFS root stays read-only and nothing persists after reboot. `/run` (agent DB, artifacts, logs, token, UDS) is tmpfs.
 
-### 2.3 Interrupts & Timers
-- **GDT / TSS:** 64-bit Global Descriptor Table with Kernel Code (0x08), Kernel Data (0x10), User Data (0x18), User Code (0x20), and Task State Segment (TSS at 0x28) for Interrupt Stack Table (IST) allocation.
-- **IDT:** 256 interrupt descriptors with separate assembly ISR stubs preserving register state.
-- **Exception Handling:** Dedicated handlers for Page Faults (#PF with CR2 decoding), General Protection Faults (#GP), and Double Faults (#DF on separate IST stack).
-- **Timers:** APIC Timer calibrated against PIT/TSC for 1000Hz (1ms) preemptive scheduling ticks.
+## 3. Desktop and UI
 
-### 2.4 Syscall ABI
-- **Instruction:** `syscall` / `sysretq` using IA32_STAR, IA32_LSTAR, and IA32_SFMASK MSRs.
-- **Register Assignment (System V AMD64 Conforming):**
-  - Syscall Number: `RAX`
-  - Arguments: `RDI` (arg1), `RSI` (arg2), `RDX` (arg3), `R10` (arg4), `R8` (arg5), `R9` (arg6)
-  - Return Value: `RAX` (negative values indicate `-errno`)
-  - Clobbered: `RCX` (user RIP saved by CPU), `R11` (user RFLAGS saved by CPU)
+- **Window manager**: Openbox, dark theme `ChefDark` (`/root/.themes/ChefDark/openbox-3/themerc`) and `rc.xml` with `focusNew=yes`, window title layout, Alt-F4/Alt-Tab/Alt-F10 bindings, Win+T terminal shortcut.
+- **Panel**: `tint2` using `/usr/share/tint2/horizontal-dark-opaque.tint2rc` (task list, clock, dark palette).
+- **Terminal**: `xterm` with dark foreground/background and DejaVu Sans Mono.
+- **Chef OS Agent Console** (`ui/chef_ui.py`):
+  - header: Chef OS brand, backend/model indicator, `AGENT ONLINE/OFFLINE` status;
+  - SYSTEM: CPU %, process count, RAM %, used/total MB, uptime, load average (`/state` -> `system`);
+  - AGENT TASK: last goal, status (`running`, `awaiting_approval`, `completed`, `failed`, `blocked`, `stopped`), recent steps with pass/fail marks and result summary;
+  - PENDING APPROVALS: action, args, reason, Approve/Reject buttons (calls `POST /approve`);
+  - QUICK ACTIONS: open terminal, force screenshot refresh, status goal, screenshot goal;
+  - LAST SCREENSHOT: 4-second-refreshed thumbnail via `GET /screenshot` with dimensions/size/non-blank metadata;
+  - GOAL / CHAT: free-form goal entry (`POST /goal`) and OUTPUT log.
+  - A background poll thread keeps network I/O off the Tk main thread; results are marshalled via a queue.
+- **Input stack**: libinput (`40-libinput.conf` from the package) drives the PS/2 mouse/keyboard and the absolute USB tablet exposed by QEMU (`-usb -device usb-tablet`) and VirtualBox (`--mouse usbtablet`). `xdotool` provides XTEST input for agent tools.
 
-### 2.5 Framebuffer & Graphics Engine
-- **UEFI GOP Interface:** 32-bit linear RGBA/BGRA framebuffer with arbitrary resolutions (1920x1080 default, 1280x720 fallback).
-- **Double Buffering:** Kernel and compositor maintain a dedicated backbuffer to prevent screen tearing. Only modified dirty rectangles are blitted to the hardware frontbuffer during vertical refresh.
-- **2D Geometry & Typography:** Fast anti-aliased font rasterizer (8x16 bitmap console + TrueType vector engine in userland) and rounded rectangle renderer with alpha blending.
+## 4. `chef-agentd`
 
-### 2.6 Native Desktop Shell & Design Tokens
-- **Design Palette Tokens:**
-  - Background: `#F1EBDD` (Warm Parchment Cream)
-  - Surface Primary: `#F8F4EA` (Frosted Surface)
-  - Surface Alt: `#E8E0CE` (Secondary Surface)
-  - Text Primary: `#2B2A28` (Dark Ink)
-  - Text Muted: `#6E6A5F` (Muted Ink)
-  - Accent Coral: `#A6534A` (Restrained Crimson Accent)
-  - Border: `#DCD3BE` (Parchment Border)
-- **Primary Left Dock:** Single vertical navigation bar hosting:
-  1. Chef OS Crest Glyph
-  2. Workspace Pills (Dynamic `[1: Main]`, `[2: Coding]`, `[3: Research]`, `[4: Media]`, `[+]`)
-  3. Pinned & Dynamic Running Application Tiles with active state indicator
-  4. Audio-Reactive Waveform Visualizer (tied to PCM playback stream)
-  5. System Control Tiles (Volume Popover, Wi-Fi Popover, Clock Popover, Power Menu)
+Modules in `agentd/`:
+
+| File | Role |
+| --- | --- |
+| `policy.py` | `classify(tool, args) -> {level: safe|confirm|blocked, reason}` |
+| `tools.py` | tool schemas + implementations (`AgentTools`), screen capture metadata, system stats |
+| `backends.py` | `OllamaBackend` (local), `OpenAIBackend` (optional), `HeuristicBackend` (offline deterministic), retry + fallback |
+| `agent.py` | `AgentEngine`: ReAct loop, step limit, policy gates, approval resume, SQLite persistence, events |
+| `server.py` | `AgentService.dispatch`, bearer-auth HTTP server, 0600 Unix socket server, signal handling |
+| `__main__.py` | CLI entry: `--socket --artifacts --workspace --db --http-bind --token-file --announce --backend` |
+
+Defaults (overridable by flags or env): socket `/run/chef/agent.sock`, artifacts `/run/chef/artifacts`, workspace `/root/chef-workspace`, DB `/run/chef/agent.db`, HTTP `127.0.0.1:8787`, token file `/run/chef/agent.token`. `chef-session` passes `--http-bind` from `chef.agent_http` and `--announce /dev/console`, which appends `CHEF_AGENT_HTTP_TOKEN=<48 hex>` to the serial console for host tooling.
+
+### Backends
+
+- **auto** (default): tries local Ollama first (`CHEF_OLLAMA_URL`, default `http://127.0.0.1:11434`; `CHEF_MODEL`, default `qwen2.5:3b`) via `/api/chat` with JSON output/tool_calls support; retries transient failures once; on failure falls back to the deterministic heuristic planner. No Ollama is bundled in the image.
+- **openai**: OpenAI-compatible `/chat/completions` server, enabled only when `CHEF_OPENAI_BASE` is set or `--backend openai` is chosen. Optional `CHEF_OPENAI_API_KEY`, `CHEF_OPENAI_MODEL`.
+- **heuristic**: deterministic goal-to-tool planner used for offline verification and fallback. Handles terminal launch, system status, disk space, screenshot, mouse move/click, keyboard text, and defaults to `uname -a; uptime` then summarizes the last tool result.
+- **ollama / openai** selections still fall back to heuristic on connection/parse errors.
+
+The model system prompt requires exactly one JSON object per step: `{"thought": "...", "tool": "<name>", "args": {...}}` or `{"thought": "...", "final": "..."}`. Tool names are validated against the schema set. `MAX_STEPS = 8` per task; exceeding it ends the task with status `stopped`.
+
+### Tools
+
+| Tool | Args | Notes |
+| --- | --- | --- |
+| `capture_screen` | `{}` | Writes `/run/chef/artifacts/screen.png` via `scrot` (falls back to `import`), returns path, width, height, size, grayscale stddev, `non_blank`, timestamp. `GET /screenshot` returns the raw PNG. |
+| `read_ui_state` | `{}` | Active window title/PID, focused app, visible window list, pointer location (`xdotool`), user-space processes (`/proc`), last 20 `dmesg` lines, display name. |
+| `run_shell` | `cmd`, `cwd?`, `timeout?` | `/bin/sh -c` in workspace by default, timeout clamped 1–120 s, returns `ok/code/stdout/stderr`. |
+| `file_ops` | `action: list|read|write|patch|search`, `path`, `content?`, `old?`, `new?`, `pattern?` | read/list/write/patch (replace all occurrences)/search (regex, bounded 500 files/50 matches, skips dotfiles and proc/sys/dev/run). |
+| `input_mouse` | `x`, `y`, `action?: move|click|doubleclick|mousedown|mouseup`, `button?` | `xdotool mousemove` + click; returns reported pointer location. |
+| `input_keyboard` | `text?` or `keys?` | `xdotool type --delay 8 -- <text>` or `xdotool key -- <keys>` (keys restricted to `[A-Za-z0-9_+\- ]`). |
+| `service_ctl` | `unit`, `action: status|is-active|start|stop|restart|reload|enable|disable` | Uses `rc-service`, `systemctl`, or `/etc/init.d/<unit>` if present; unit name validated; clear error if no manager/unit exists (the live image uses BusyBox init). |
+| `pkg_ctl` | `action: list|search|info|install|remove|upgrade`, `package?` | Uses `/sbin/apk` (or `apt-get` fallback), package names validated for mutating actions, timeout 60 s. |
+
+### Agent loop, events, persistence
+
+- `POST /goal` creates a task row, then `AgentEngine._drive` runs synchronously in the request thread: ask backend -> normalize action -> classify policy -> pause for approval (`confirm`) or terminate (`blocked`) or execute tool -> append step -> repeat until `final`, step limit, or policy stop. A blocked tool is recorded as a failed step and the task ends with status `blocked`.
+- On `confirm`, the task status becomes `awaiting_approval`, the pending action is stored in memory and in SQLite `approvals`; `POST /approve` resumes the loop with the exact stored action (approved) or records a rejection step and continues (rejected).
+- Every state change emits a structured event `{seq, ts, kind, task_id, data}` (kinds include `agent_online`, `goal_started`, `approval_required`, `approval_granted`, `approval_rejected`, `tool_started`, `tool_completed`, `artifact_created`, `policy_blocked`, `task_finished`). Events are kept in a bounded in-memory ring (500) and served by `GET /events?since=<seq>`.
+- SQLite tables: `tasks(id, goal, status, result, created_at, updated_at)`, `steps(id, task_id, idx, thought, tool, args, policy, result, created_at)`, `approvals(id, task_id, tool, args, reason, status, created_at, resolved_at)`, `artifacts(id, task_id, kind, path, meta, created_at)`. `GET /history?limit=N` returns recent tasks with their steps and artifacts for replay/debugging. The DB lives at `/run/chef/agent.db` (tmpfs overlay; per-boot history).
+
+### Policy model (`agentd/policy.py`)
+
+- **safe**: perception/input tools, read-only service/package queries, workspace file reads/list/search, and shell commands whose every segment is on a read-only allowlist (`uname`, `df`, `head`, `grep`, `ls`, `xdotool` without `exec/spawn`, `xterm` without `-e`, etc.), has no command substitution/subshell, uses only safe flags, and redirects only to `/dev/null` or file descriptors.
+- **confirm**: everything else — including all mutating commands (`rm`, `find -delete`, `tee`, `cp/mv`, `chmod`, `sed -i`, `python -c`, `sh -c`, `sudo`, redirection to files, expansion/globbing, leading environment assignments, shell `cwd` outside `/root/chef-workspace` or `/tmp`), package install/remove/upgrade, service start/stop/restart/..., and `file_ops write|patch` outside `/root/chef-workspace` and `/tmp` (checked on both `abspath` and `realpath`, so workspace symlinks cannot escape). Direct `/tool` calls for confirm actions are refused with HTTP 409; goals pause in `awaiting_approval` until `POST /approve` carries explicit approval.
+- **blocked**: root deletion (`rm` targeting `/` or `/*`, including inside command substitution), filesystem format/wipe (`mkfs*`, `wipefs`, `blkdiscard`, `dd of=/dev/...`, disk partitioning), raw writes/redirects to block devices, remote pipe-to-shell (`curl|sh`), credential path access (`/etc/shadow`, `/etc/shadow-`, `/etc/gshadow`, `~/.ssh`, private keys, `/run/chef/agent.token`, including normalized path variants, symlinks, and shell redirection targets), firewall lockout, fork bombs, invalid package/service/key names, and unknown tools. Blocked actions never execute and return HTTP 403 on `/tool` or end the task `blocked` in a goal.
+
+`shortcut:` The shell classifier is a read-only allowlist plus regex blocklist, not an OS sandbox. It is sized for this single-user live prototype; a multi-user or network-exposed deployment should replace it with OS-level isolation (container/sandbox/allowlisted exec).
+
+## 5. HTTP and Unix-socket API
+
+All HTTP endpoints require `Authorization: Bearer <token>` (or `X-Chef-Token`); unauthorized requests get 401. Responses are JSON except `/screenshot` (`image/png`), with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Request bodies are capped at 64 KiB.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health`, `/healthz` | liveness, version, backend, tools, policy modes, paths |
+| GET | `/state` | full snapshot: system stats, backend, active/last task, pending approvals, last screenshot/UI state, recent events |
+| GET | `/events?since=N` | structured events after sequence N |
+| GET | `/history?limit=N` | SQLite task/step/artifact history |
+| GET | `/screenshot` | triggers a fresh capture and returns PNG bytes |
+| GET | `/task/<id>` | task with steps (also used by host poller) |
+| POST | `/goal` | `{goal}`; runs the agent loop, returns task; may pause `awaiting_approval` |
+| POST | `/approve` | `{approval_id, approve}`; resumes or rejects a pending approval |
+| POST | `/capture_screen` | capture tool wrapper returning metadata |
+| POST | `/tool` | `{tool, args}`; direct safe-tool invocation only (confirm -> 409, blocked -> 403) |
+
+`POST /shutdown` is intentionally not exposed (403). The Unix socket at `/run/chef/agent.sock` (mode 0600) accepts one JSON object per line `{method, path, query?, body?}` and returns one JSON line (screenshot binary is base64 in `png_base64`); it has no bearer token and relies on filesystem permissions (root-only).
+
+### Host controller (`scripts/agent_ctl.sh`)
+
+A bash wrapper around an embedded Python 3 stdlib client. Token resolution: `--token` > `CHEF_AGENT_TOKEN` > `CHEF_AGENT_TOKEN_FILE` / `/run/chef/agent.token` > last `CHEF_AGENT_HTTP_TOKEN=` line in the serial log. Default URL `http://127.0.0.1:18787` (host port `CHEF_AGENT_PORT`/`QEMU_HTTP_PORT`, guest 8787), serial log `build/qemu-serial.log`.
+
+Subcommands: `serial-tail [-n N] [-f]`, `token`, `health`, `wait --timeout`, `state`, `events [--since]`, `history [--limit]`, `screenshot [path]`, `capture`, `goal <text...> [--wait SECONDS]` (exits 0 only on `completed`), `task <id>`, `approve <id> [--reject]`, `tool <name> [json-args]`, `mouse x y [--action ...] [--button N]`, `keyboard --text ... | --keys ...`, `ui-state`. Global options `--url`, `--token`, `--serial` precede the subcommand.
+
+## 6. QEMU and verification
+
+`scripts/run_qemu.sh` (env: `QEMU_DISPLAY=auto|none|gtk|sdl`, `QEMU_HTTP_PORT=18787`, `QEMU_SERIAL_LOG`, `QEMU_MEM=4096`, `QEMU_SMP=4`, `QEMU_ACCEL=auto|tcg|kvm`, `QEMU_UEFI=0|1`, `QEMU_EXTRA`):
+
+- machine `pc`, `-vga std`, `-usb -device usb-tablet`, `-device e1000,netdev=net0`, user networking with `hostfwd=tcp:127.0.0.1:18787-:8787`;
+- KVM if `/dev/kvm` is readable/writable and not overridden, otherwise `-accel tcg,thread=multi -cpu max`;
+- serial to a file (`-serial file:...`), monitor disabled, `-display none|gtk|sdl` (`auto` picks gtk when a display is present, else none);
+- `QEMU_UEFI=1` attaches OVMF code (read-only pflash) + a copied vars pflash; default uses SeaBIOS;
+- `-L` picks the QEMU data directory containing `bios.bin` from available prefixes (host/user-space fallback); a harmless `kvmvapic.bin` missing warning may appear with the partial user-space share.
+
+`scripts/verify.sh` boots headless (`QEMU_DISPLAY=none`, TCG by default), waits up to `VERIFY_BOOT_TIMEOUT` (300 s) for `SESSION_READY` in serial, then runs: health check; compositor/dashboard/window/process assertions; non-blank PNG capture (dimensions, size, stddev); absolute mouse move (`317,241`) verified via UI state; opening a terminal through a goal and typing `echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt` via `input_keyboard` plus `Return`, verified by reading the file through `run_shell`; two test goals asserting `completed`; policy probes (safe `df -h /` ok, `rm -rf /tmp/...` gets approval gate, `rm -rf /` blocked, unlisted `find -delete`, credential path with `/./`, glob and input-redirection expansion, env-prefix assignment, out-of-workspace cwd, token-file read, recursive search not leaking credential files); SQLite history presence and screenshot artifact; final state snapshot. QEMU is killed on exit via trap.
+
+## 7. VirtualBox guide
+
+Tested design target is VirtualBox 7.x with either BIOS or UEFI firmware (Secure Boot off; Limine is unsigned). The kernel module closure includes `vmwgfx`, `vboxvideo`, `e1000`, `e1000e`, `usbhid`, `xhci-pci`, `ehci-pci`, `uhci-hcd`, `psmouse`, `evdev`, and `af_packet`.
+
+```bash
+VBoxManage createvm --name "Chef OS" --ostype Linux26_64 --register
+VBoxManage modifyvm "Chef OS" \
+  --memory 4096 --cpus 4 --vram 128 --graphicscontroller vmsvga \
+  --firmware efi \                # or omit / --firmware bios
+  --ioapic on --mouse usbtablet --keyboard ps2 \
+  --nic1 nat --nictype1 82540EM --cableconnected1 on \
+  --boot1 dvd --boot2 none --boot3 none --boot4 none \
+  --audio-enabled off
+VBoxManage modifyvm "Chef OS" --natpf1 "agent,tcp,127.0.0.1,18787,,8787"
+VBoxManage storagectl "Chef OS" --name SATA --add sata --controller IntelAhci
+VBoxManage storageattach "Chef OS" --storagectl SATA --port 0 --device 0 \
+  --type dvddrive --medium "$PWD/dist/chef-os.iso"
+# Optional serial log for host tooling (UART1 = COM1 0x3F8 IRQ4):
+VBoxManage modifyvm "Chef OS" --uart1 0x3F8 4 --uartmode1 file /tmp/chef-os-serial.log
+VBoxManage startvm "Chef OS" --type gui
+# or: VBoxManage startvm "Chef OS" --type headless
+```
+
+Then from the host:
+
+```bash
+QEMU_SERIAL_LOG=/tmp/chef-os-serial.log scripts/agent_ctl.sh --serial /tmp/chef-os-serial.log wait --timeout 120
+scripts/agent_ctl.sh health
+scripts/agent_ctl.sh screenshot /tmp/vbox-screen.png
+```
+
+Notes and troubleshooting:
+
+- **Black screen / Xorg fails**: ensure `--graphicscontroller vmsvga` (preferred; `vboxvideo` module also exists). From the guest serial shell or saved serial log, inspect `/run/chef/xorg.log` and `/run/chef/xorg.out`; check `/dev/dri/card0` exists and `bochs`/`vmwgfx`/`vboxvideo` loaded (`lsmod`). If UEFI GOP leaves no framebuffer, switch `--graphicscontroller vmsvga` or run BIOS firmware.
+- **Mouse/keyboard unusable**: set `--mouse usbtablet`; keep `--keyboard ps2`. Verify `libinput` sees devices with `grep -i libinput /run/chef/xorg.log` and `xdotool getmouselocation`. Tint2/Openbox focus follows the pointer (`focusNew=yes`).
+- **HTTP unreachable from host**: check the NAT port-forward rule exists (`VBoxManage showvminfo "Chef OS" | grep natpf1`), the guest got a DHCP lease (`ifconfig eth0` in serial shell; QEMU/VBox NAT default is 10.0.2.15), and the token was announced in serial (`CHEF_AGENT_HTTP_TOKEN=`). `agent_ctl.sh` discovers the token from the serial log automatically. Binding `0.0.0.0:8787` is inside the guest only; the NAT rule binds host `127.0.0.1`.
+- **Network missing**: QEMU/VBox user-mode NAT uses DHCP; the image runs `udhcpc` on the first non-loopback interface in `rcS` (requires `af_packet` module, included). If you change the emulated NIC type, add the matching kernel module to `FEATURE_MODULES` and rebuild the rootfs.
+- **UEFI boot**: disable Secure Boot (unsigned Limine), enable EFI, attach the same hybrid ISO; `BOOTX64.EFI` under `/EFI/BOOT` is used. 32-bit UEFI is not supported.
+- **No persistence**: the live root is read-only SquashFS with a RAM overlay; reboot discards files, task history and installed packages.
+- **Performance**: enable nested virtualization/KVM in the host if available; otherwise TCG is slow but boots in tens of seconds on a modern CPU.
+
+## 8. Security notes and known limits
+
+- **Single-user prototype trust model**: automatic root GUI login (`tty1`), passwordless root serial shell (`ttyS0`), no display manager auth, Xorg local socket with `-ac` on `-nolisten tcp`. Anyone with console/serial access is root. Not suitable as-is for multi-user or exposed hosts.
+- **Agent API**: random 192-bit bearer token per boot, written 0600 in tmpfs and announced on serial for host tooling. HTTP is plaintext and bound to `0.0.0.0:8787` inside the guest so NAT port-forwarding works; host forwarding defaults to `127.0.0.1:18787`. Do not expose the guest or forwarded port beyond the host. The Unix socket is root-only (0600) and has no token. The serial log itself contains the token; `run_qemu.sh`/`verify.sh` use `umask 077` and pre-create the serial log mode `0600`, and `verify.sh` keeps `build/verify` mode `0700` with freshly recreated artifacts mode `0600`. Treat the serial log and any API token as root-equivalent secrets.
+- **Policy is not a sandbox**: shell execution runs as root, and the classifier is a read-only allowlist (fail-closed to `confirm`) plus blocklist regexes. `input_mouse`/`input_keyboard` are safe-class perception/input actions by design, so typing or clicking inside a focused terminal can execute commands without an approval prompt; the bearer token holder is therefore effectively root-equivalent inside the guest, just as a console user is. Approval prompts are a guardrail for routine agent autonomy, not a boundary against a malicious token holder or model. A motivated model/user can still find legitimate shell/mutating paths to approve; explicit user approval is the control for mutating actions, and blocked patterns are best-effort guardrails. SSH/Tailscale/remote model endpoints are optional and disabled unless configured; do not enable them on untrusted networks without adding OS-level isolation. If an OpenAI-compatible remote backend is configured, the goal and tool observations (including shell output and UI metadata; screenshots stay local unless the backend request includes them—it currently sends text only) leave the guest to that endpoint; local Ollama or heuristic keeps data in the VM.
+- **Heuristic fallback** is deterministic and limited to common demo/verification goals; connect a local Ollama or OpenAI-compatible endpoint for general reasoning. Model calls are retried once then fall back.
+- **Rootfs package scripts skipped**: `apk --no-scripts` avoids post-install script execution requirements during unprivileged builds; the session/init scripts perform the needed runtime setup. ImageMagic, fontconfig and udev caches generate at boot into the writable overlay.
+- **Not implemented by design (kept minimal)**: persistence, multi-user accounts, SSH/Tailscale packages, GUI session manager, sandboxed tool execution, 32-bit UEFI, Secure Boot signing.

@@ -1,25 +1,8 @@
-# Build outputs & temporary binaries
+# Chef OS build artifacts
 build/
 dist/
 *.iso
 *.img
-*.vmdk
-*.qcow2
-*.o
-*.a
-*.so
-*.elf
-*.bin
-
-# Toolchain downloads & caches
-toolchain/binutils-*/
-toolchain/gcc-*/
-toolchain/sysroot/
-
-# Editor & OS temporary files
-.DS_Store
-*.swp
-*~
-.idea/
-.vscode/
-qemu_serial.log
+*.log
+__pycache__/
+*.pyc

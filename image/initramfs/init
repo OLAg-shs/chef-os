@@ -1,0 +1,70 @@
+#!/bin/busybox sh
+# Chef OS initramfs: mount live squashfs on CD/ISO, stack a writable overlay, switch_root.
+/bin/busybox --install -s /bin 2>/dev/null || true
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mkdir -p /proc /sys /dev /run /cdrom /lower /newroot
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+
+# Storage + live filesystem modules (included in the initramfs module tree).
+for m in sr_mod cdrom isofs squashfs overlay loop ata_piix ahci sd_mod virtio_blk virtio_scsi virtio_pci; do
+  /bin/busybox modprobe "$m" 2>/dev/null || true
+done
+
+# Find and mount the live medium containing /chef/rootfs.sfs.
+i=0
+found=0
+while [ "$i" -lt 80 ] && [ "$found" -eq 0 ]; do
+  for dev in /dev/sr0 /dev/sr1 /dev/vda /dev/sda; do
+    [ -b "$dev" ] || continue
+    if mount -t iso9660 -o ro "$dev" /cdrom 2>/dev/null; then
+      if [ -f /cdrom/chef/rootfs.sfs ]; then
+        found=1
+        break
+      fi
+      umount /cdrom 2>/dev/null || true
+    fi
+  done
+  [ "$found" -eq 1 ] && break
+  /bin/busybox usleep 250000
+  i=$((i + 1))
+done
+
+if [ "$found" -ne 1 ]; then
+  echo "INITRAMFS ERROR: /chef/rootfs.sfs not found on any live medium" > /dev/console
+  exec /bin/busybox sh
+fi
+
+# Ephemeral overlay state in RAM.
+mount -t tmpfs -o mode=0755,size=2G tmpfs /run
+mkdir -p /run/overlay/upper /run/overlay/work
+
+[ -b /dev/loop0 ] || mknod /dev/loop0 b 7 0 2>/dev/null || true
+if ! losetup /dev/loop0 /cdrom/chef/rootfs.sfs 2>/dev/null; then
+  echo "INITRAMFS ERROR: losetup failed for /dev/loop0" > /dev/console
+  exec /bin/busybox sh
+fi
+if ! mount -t squashfs -o ro /dev/loop0 /lower; then
+  echo "INITRAMFS ERROR: squashfs mount failed" > /dev/console
+  exec /bin/busybox sh
+fi
+
+mount -t overlay overlay \
+  -o lowerdir=/lower,upperdir=/run/overlay/upper,workdir=/run/overlay/work \
+  /newroot || {
+    echo "INITRAMFS ERROR: overlay mount failed" > /dev/console
+    exec /bin/busybox sh
+  }
+
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/.chef-live/cdrom /newroot/.chef-live/lower
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
+mount --move /run /newroot/run
+mount --move /cdrom /newroot/.chef-live/cdrom
+mount --move /lower /newroot/.chef-live/lower
+
+exec switch_root /newroot /sbin/init

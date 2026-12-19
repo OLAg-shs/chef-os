@@ -1,0 +1,38 @@
+#!/bin/sh
+# BusyBox udhcpc hook script.
+valid_addr() {
+  case "$1" in
+    ''|*[!0-9a-fA-F:.]*) return 1 ;;
+  esac
+  return 0
+}
+
+case "$1" in
+  deconfig)
+    ifconfig "$interface" 0.0.0.0 up 2>/dev/null || true
+    ;;
+  bound|renew)
+    valid_addr "$ip" || exit 0
+    subnet="${subnet:-255.255.255.0}"
+    valid_addr "$subnet" || subnet="255.255.255.0"
+    broadcast="${broadcast:-$ip}"
+    valid_addr "$broadcast" || broadcast="$ip"
+    ifconfig "$interface" "$ip" netmask "$subnet" broadcast "$broadcast" 2>/dev/null || \
+      ifconfig "$interface" "$ip" netmask "$subnet" 2>/dev/null || true
+    if [ -n "${router:-}" ]; then
+      for r in $router; do
+        valid_addr "$r" || continue
+        route add default gw "$r" dev "$interface" 2>/dev/null || route add default gw "$r" 2>/dev/null || true
+      done
+    fi
+    if [ -n "${dns:-}" ]; then
+      mkdir -p /etc
+      : > /etc/resolv.conf
+      for d in $dns; do
+        valid_addr "$d" || continue
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    ;;
+esac
+exit 0

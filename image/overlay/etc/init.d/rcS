@@ -1,0 +1,45 @@
+#!/bin/sh
+# Early userspace setup for the live Chef OS image.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+BUSYBOX=/bin/busybox
+
+hostname chef-os 2>/dev/null || echo chef-os > /proc/sys/kernel/hostname
+mkdir -p /dev/pts /dev/shm /run/udev /run/chef/artifacts /run/user/0 \
+         /tmp/.X11-unix /root/chef-workspace /root/.config /root/.cache
+chmod 1777 /tmp
+chmod 700 /run/user/0 /run/chef
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+
+# eudev populates device nodes/permissions for DRM, evdev and USB tablet.
+if [ -x /sbin/udevd ]; then
+  /sbin/udevd --daemon 2>/dev/null || true
+  /bin/udevadm trigger --action=add 2>/dev/null || true
+  /bin/udevadm settle --timeout=10 2>/dev/null || true
+fi
+
+# Explicit loads cover QEMU std/virtio VGA, VirtualBox VMSVGA/VBoxSVGA, USB tablet, PS/2, NIC.
+for m in drm drm_kms_helper bochs vmwgfx vboxvideo virtio-gpu simpledrm \
+         evdev psmouse usbhid hid-generic hid-multitouch \
+         e1000 e1000e virtio-net af_packet; do
+  $BUSYBOX modprobe "$m" >/dev/null 2>&1 || true
+done
+
+# Networking: loopback + DHCP on the first non-loopback interface.
+$BUSYBOX ifconfig lo 127.0.0.1 up 2>/dev/null || true
+IFACE=""
+for p in /sys/class/net/*; do
+  [ -d "$p" ] || continue
+  n="${p##*/}"
+  if [ "$n" != "lo" ]; then IFACE="$n"; break; fi
+done
+if [ -n "$IFACE" ]; then
+  $BUSYBOX ifconfig "$IFACE" up 2>/dev/null || true
+  $BUSYBOX udhcpc -i "$IFACE" -s /usr/local/bin/udhcpc.script -b \
+    -p /run/udhcpc.pid >/run/udhcpc.log 2>&1 &
+  echo "net: DHCP requested on $IFACE"
+fi
+
+mkdir -p /media/cdrom
+mount -t iso9660 -o ro /dev/sr0 /media/cdrom 2>/dev/null || true
+echo "CHEF_OS_BOOT_READY userspace=alpine linux=$(uname -r)"
