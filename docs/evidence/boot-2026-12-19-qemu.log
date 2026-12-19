@@ -1,6 +1,0 @@
-# Chef OS Boot Verification — QEMU + OVMF + ISO (2026-12-19)
-
-Headless boot: scripts/run_qemu.sh -no-reboot (QEMU 10.2.1, OVMF 2025.11, Limine v12.12.0, ISO dist/chef-os.iso).
-Full serial output below. All kernel subsystems initialized OK; compositor + tiling WM online.
-
-
