@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -11,15 +12,22 @@ from .tools import TOOL_SCHEMAS
 
 TOOL_NAMES = {t["name"] for t in TOOL_SCHEMAS}
 SYSTEM_PROMPT = (
-    "You are Chef OS's local machine agent. You can perceive the screen and act through tools. "
+    "You are Chef OS's local root machine agent on a live Alpine Linux desktop. "
+    "You perceive the screen and act through tools with full root access. "
     "Reply with exactly one JSON object and no markdown. Either "
     '{"thought":"...","tool":"<name>","args":{...}} or {"thought":"...","final":"..."}. '
-    "Never invent tool results. Prefer the smallest safe action. Tools: "
-    + json.dumps(TOOL_SCHEMAS)
+    "Never invent tool results. Prefer the smallest safe action. "
+    "For run_shell omit cwd (it defaults to /root/chef-workspace; never use / or /etc as cwd); "
+    "use run_shell for system inspection such as uname -a, free -m, df -h, uptime, cat /proc/stat. "
+    "For file_ops write/patch keep paths inside /root/chef-workspace or /tmp. "
+    "When asked to continue building the OS, actually inspect the system, write or patch files in "
+    "/root/chef-workspace with file_ops, verify them with run_shell, and capture a screenshot. "
+    "Tools: " + json.dumps(TOOL_SCHEMAS)
 )
 
 
 MODEL_RETRIES = 2
+MODEL_TIMEOUT = 90
 
 
 def _call_with_retry(fn, attempts=MODEL_RETRIES):
@@ -100,6 +108,44 @@ class HeuristicBackend:
                 detail = "error: " + str(res.get("error") or res.get("stderr") or "unknown")[:500]
             return {"thought": "returning final summary", "final": f"{prefix} {detail}"[:4000]}
 
+        wants_build = any(w in g for w in (
+            "build the os", "building the os", "building chef os", "create the os",
+            "creating the os", "creating chef os", "continue building", "continue improving",
+            "improve the os", "continue the os", "keep building", "os-build",
+        )) or g.strip() == "continue" or g.startswith("continue ")
+        if wants_build:
+            if not has("run_shell", lambda a: "uname -sr" in str(a.get("cmd", "")) and "df -h" in str(a.get("cmd", ""))):
+                return {"thought": "Inspecting the live kernel, memory and disk baseline before building.",
+                        "tool": "run_shell",
+                        "args": {"cmd": "uname -sr; free -m | head -2; df -h / | tail -1"}}
+            if not has("file_ops", lambda a: a.get("action") == "write"):
+                plan = (
+                    "# Chef OS Build Plan\n\n"
+                    f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n"
+                    f"Goal: {goal[:400]}\n\n"
+                    "## Baseline\n"
+                    "- Reproducible Alpine + Linux kernel live ISO\n"
+                    "- Xorg/Openbox/tint2/xterm desktop and Tk Chef Command Center\n"
+                    "- chef-agentd with root tools, approval gates and SQLite history\n\n"
+                    "## Next iteration\n"
+                    "1. Review kernel, memory and disk output from the first step.\n"
+                    "2. Extend workspace tools or desktop panels for the goal.\n"
+                    "3. Re-run make verify and keep the image reproducible.\n"
+                )
+                return {"thought": "Writing the next OS build plan into the persistent-in-session workspace.",
+                        "tool": "file_ops",
+                        "args": {"action": "write", "path": "/root/chef-workspace/os-build/PLAN.md", "content": plan}}
+            if not has("run_shell", lambda a: "os-build/PLAN.md" in str(a.get("cmd", "")) and "wc -l" in str(a.get("cmd", ""))):
+                return {"thought": "Verifying the generated build plan on disk.",
+                        "tool": "run_shell",
+                        "args": {"cmd": "wc -l /root/chef-workspace/os-build/PLAN.md; head -5 /root/chef-workspace/os-build/PLAN.md"}}
+            if not has("capture_screen"):
+                return {"thought": "Capturing the current desktop to confirm the build state visually.",
+                        "tool": "capture_screen", "args": {}}
+            return {"thought": "Returning the completed build iteration summary.",
+                    "final": "Built the next Chef OS iteration: collected kernel/memory/disk baseline, wrote "
+                             "/root/chef-workspace/os-build/PLAN.md, verified it, and captured a screenshot."}
+
         wants_terminal = any(w in g for w in ("open terminal", "launch terminal", "start terminal"))
         wants_disk = any(w in g for w in ("disk", "space", "storage", "filesystem", "df "))
         wants_status = any(w in g for w in ("system status", "cpu", "memory", "ram", "load", "uptime"))
@@ -151,29 +197,74 @@ class OllamaBackend:
 
     def __init__(self, url=None, model=None):
         self.url = (url or os.environ.get("CHEF_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
-        self.model = model or os.environ.get("CHEF_MODEL") or "qwen2.5:3b"
+        self.configured_model = model or os.environ.get("CHEF_MODEL") or ""
+        self.model = self.configured_model or "auto"
         self.name = "ollama"
+        self._model_resolved = False
+        self._model_lock = threading.Lock()
+        self.timeout = MODEL_TIMEOUT
+        try:
+            self.timeout = max(10, min(300, int(os.environ.get("CHEF_MODEL_TIMEOUT", MODEL_TIMEOUT) or MODEL_TIMEOUT)))
+        except (TypeError, ValueError):
+            pass
+
+    def _resolve_model(self):
+        with self._model_lock:
+            if self._model_resolved:
+                return self.model
+        chosen = self.configured_model
+        try:
+            with urllib.request.urlopen(self.url + "/api/tags", timeout=3) as resp:
+                tags = json.loads(resp.read().decode("utf-8"))
+            names = [str(m.get("name") or m.get("model") or "") for m in tags.get("models", []) if isinstance(m, dict)]
+            names = [n for n in names if n]
+            if chosen and names and chosen not in names:
+                base = chosen.split(":")[0]
+                match = next((n for n in names if n == chosen or n.split(":")[0] == base), None)
+                if match:
+                    chosen = match
+            if not chosen:
+                for cand in ("llama3.2:latest", "qwen3.5:4b", "chef-lab-agent:latest"):
+                    if cand in names:
+                        chosen = cand
+                        break
+                if not chosen and names:
+                    chosen = names[0]
+            if not chosen:
+                chosen = "qwen2.5:3b"
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError):
+            if not chosen:
+                chosen = "qwen2.5:3b"
+        with self._model_lock:
+            self.model = chosen
+            self._model_resolved = True
+        return chosen
 
     def _call(self, goal, history):
         prompt = (
             f"Goal: {goal}\n\nPrevious tool steps:\n{_history_text(history)}\n\n"
             "Choose the next single action now as JSON."
         )
-        body = json.dumps({
-            "model": self.model,
+        model = self._resolve_model()
+        payload = {
+            "model": model,
             "stream": False,
             "format": "json",
+            "keep_alive": "10m",
             "options": {"temperature": 0},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-        }).encode("utf-8")
+        }
+        if any(k in model.lower() for k in ("qwen3", "chef-lab-agent")):
+            payload["think"] = False
+        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.url + "/api/chat", data=body, method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         msg = data.get("message") or {}
         if msg.get("tool_calls"):

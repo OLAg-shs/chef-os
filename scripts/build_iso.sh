@@ -25,6 +25,8 @@ bash "$ROOT_DIR/scripts/build_rootfs.sh"
 KVER="$(ls "$ROOTFS/lib/modules" | head -1)"
 echo "[iso] overlay session + agent + UI (kernel $KVER)"
 cp -a "$ROOT_DIR/image/overlay/." "$ROOTFS/"
+mkdir -p "$ROOTFS/usr/share/backgrounds"
+python3 "$ROOT_DIR/scripts/make_wallpaper.py" "$ROOTFS/usr/share/backgrounds/chef-os.png"
 
 rm -rf "$ROOTFS/usr/local/lib/chef-agent" "$ROOTFS/usr/local/lib/chef-os"
 mkdir -p "$ROOTFS/usr/local/lib/chef-agent/agentd" "$ROOTFS/usr/local/lib/chef-os"

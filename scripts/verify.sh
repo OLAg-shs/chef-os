@@ -35,6 +35,8 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$OUT_DIR"
 chmod 700 "$OUT_DIR"
+log "running host-side agent logic self-check"
+python3 "$ROOT_DIR/scripts/selfcheck_agent.py" || fail "agent logic self-check failed"
 if [ "${VERIFY_SKIP_BUILD:-0}" != "1" ] || [ ! -f "$ROOT_DIR/dist/chef-os.iso" ]; then
   log "building ISO"
   bash "$ROOT_DIR/scripts/build_iso.sh"
@@ -46,6 +48,8 @@ export QEMU_HTTP_PORT="$PORT"
 export CHEF_AGENT_PORT="$PORT"
 export QEMU_SERIAL_LOG="$SERIAL_LOG"
 export QEMU_ACCEL="${QEMU_ACCEL:-tcg}"
+# Keep verification deterministic/offline: use the heuristic planner, not host Ollama.
+export QEMU_HOST_OLLAMA=0
 
 log "booting QEMU (TCG unless KVM available) on HTTP port $PORT"
 bash "$ROOT_DIR/scripts/run_qemu.sh" >"$OUT_DIR/qemu.log" 2>&1 &
@@ -73,6 +77,16 @@ log "guest serial reported boot + Xorg + session ready"
 log "checking chef-agentd health"
 bash "$CTL" --serial "$SERIAL_LOG" wait --timeout 90 >/dev/null || fail "chef-agentd health check failed"
 bash "$CTL" --serial "$SERIAL_LOG" health >"$OUT_DIR/health.json" || fail "health endpoint unhealthy"
+python3 - "$OUT_DIR/health.json" <<'EOF' || fail "health/root/kernel assertion failed"
+import json, sys
+h = json.load(open(sys.argv[1]))
+assert h.get("ok") is True, h
+assert h.get("uid") == 0, f"agent not root: uid={h.get('uid')}"
+assert str(h.get("kernel", "")).strip(), f"missing live kernel release: {h}"
+assert h.get("autopilot") is False, "autopilot must default off"
+assert int(h.get("max_steps", 0)) >= 20, h.get("max_steps")
+print(f"[verify] root uid=0 kernel={h.get('kernel')} arch={h.get('arch')} max_steps={h.get('max_steps')}")
+EOF
 PASS=$((PASS + 1))
 
 log "checking compositor, dashboard window and input stack"
@@ -153,6 +167,48 @@ t = json.load(open(sys.argv[1]))
 assert t.get("status") == "completed", t.get("status")
 assert "screenshot" in (t.get("result") or "").lower(), t.get("result")
 PY
+PASS=$((PASS + 1))
+
+log "building/continuing the OS and autopilot toggle probes"
+bash "$CTL" --serial "$SERIAL_LOG" goal "Continue building Chef OS: inspect kernel, memory and disk, write the next OS build plan in /root/chef-workspace/os-build/PLAN.md, verify it, and take a screenshot." --wait 60 >"$OUT_DIR/goal-build.json" \
+  || fail "build/continue goal did not complete"
+python3 - "$OUT_DIR/goal-build.json" <<'EOF' || fail "build goal assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t
+assert t.get("steps_count", 0) >= 4, t.get("steps_count")
+assert "PLAN.md" in (t.get("result") or ""), t.get("result")
+print(f"[verify] build goal completed in {t.get('steps_count')} steps")
+EOF
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"read","path":"/root/chef-workspace/os-build/PLAN.md"}' >"$OUT_DIR/build-plan.json" \
+  || fail "agent-created OS build plan missing"
+python3 - "$OUT_DIR/build-plan.json" <<'EOF' || fail "build plan content assertion failed"
+import json, sys
+r = (json.load(open(sys.argv[1])).get("result") or {})
+assert r.get("ok"), r
+text = r.get("content") or ""
+assert "Chef OS Build Plan" in text and "Next iteration" in text, text[:200]
+print(f"[verify] workspace OS build plan present ({len(text)} bytes)")
+EOF
+bash "$CTL" --serial "$SERIAL_LOG" continue "Add another verified iteration to the OS build plan." --wait 60 >"$OUT_DIR/goal-continue.json" \
+  || fail "continue endpoint goal did not complete"
+python3 - "$OUT_DIR/goal-continue.json" <<'EOF' || fail "continue goal assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t
+assert t.get("steps_count", 0) >= 4, t.get("steps_count")
+assert "Previous goal" in (t.get("goal") or ""), t.get("goal")
+print(f"[verify] continuation completed in {t.get('steps_count')} steps")
+EOF
+bash "$CTL" --serial "$SERIAL_LOG" autopilot >"$OUT_DIR/autopilot-on.json" || fail "autopilot on failed"
+grep -q '"autopilot": true' "$OUT_DIR/autopilot-on.json" || fail "autopilot on not reported"
+bash "$CTL" --serial "$SERIAL_LOG" state >"$OUT_DIR/state-autopilot.json" || fail "state failed while autopilot on"
+python3 - "$OUT_DIR/state-autopilot.json" <<'EOF' || fail "autopilot state not active"
+import json, sys
+assert json.load(open(sys.argv[1])).get("autopilot") is True
+EOF
+bash "$CTL" --serial "$SERIAL_LOG" autopilot --off >"$OUT_DIR/autopilot-off.json" || fail "autopilot off failed"
+grep -q '"autopilot": false' "$OUT_DIR/autopilot-off.json" || fail "autopilot off not reported"
 PASS=$((PASS + 1))
 
 log "checking policy gates (safe / confirm / blocked)"

@@ -1,0 +1,22 @@
+! Chef OS Tokyo-night style xterm palette
+XTerm*background: #0a0e17
+XTerm*foreground: #e8eefc
+XTerm*cursorColor: #7aa2f7
+XTerm*faceName: DejaVu Sans Mono
+XTerm*faceSize: 10
+XTerm*color0: #15161e
+XTerm*color1: #f7768e
+XTerm*color2: #9ece6a
+XTerm*color3: #e0af68
+XTerm*color4: #7aa2f7
+XTerm*color5: #bb9af7
+XTerm*color6: #7dcfff
+XTerm*color7: #c0caf5
+XTerm*color8: #414868
+XTerm*color9: #ff899d
+XTerm*color10: #b9f27c
+XTerm*color11: #f4b678
+XTerm*color12: #8db0ff
+XTerm*color13: #c7a9ff
+XTerm*color14: #9ed8ff
+XTerm*color15: #e8eefc

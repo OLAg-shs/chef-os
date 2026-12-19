@@ -190,13 +190,43 @@ def cmd_goal(args):
     task = obj.get("task") or {}
     task_id = task.get("id")
     deadline = time.time() + args.wait
-    while task.get("status") in ("running", "awaiting_approval") and task_id and time.time() < deadline:
+    while task.get("status") == "running" and task_id and time.time() < deadline:
         time.sleep(0.4)
         st, resp = api(args, "GET", f"/task/{task_id}")
         if st == 200 and resp.get("task"):
             task = resp["task"]
     emit(task)
     sys.exit(0 if task.get("status") == "completed" else 2)
+
+
+def _poll_task(args, obj):
+    task = obj.get("task") or {}
+    task_id = task.get("id")
+    deadline = time.time() + args.wait
+    while task.get("status") == "running" and task_id and time.time() < deadline:
+        time.sleep(0.4)
+        st, resp = api(args, "GET", f"/task/{task_id}")
+        if st == 200 and resp.get("task"):
+            task = resp["task"]
+    return task
+
+
+def cmd_continue(args):
+    extra = " ".join(args.goal).strip()
+    body = {"goal": extra} if extra else {}
+    status, obj = api(args, "POST", "/continue", body, timeout=args.timeout)
+    if status != 200:
+        emit(obj)
+        sys.exit(1)
+    task = _poll_task(args, obj)
+    emit(task)
+    sys.exit(0 if task.get("status") == "completed" else 2)
+
+
+def cmd_autopilot(args):
+    status, obj = api(args, "POST", "/autopilot", {"enabled": not args.off})
+    emit(obj)
+    sys.exit(0 if status == 200 and obj.get("ok") else 1)
 
 
 def cmd_task(args):
@@ -285,6 +315,16 @@ def main():
     p.add_argument("--wait", type=float, default=45)
     p.add_argument("--timeout", type=float, default=60)
     p.set_defaults(func=cmd_goal)
+
+    p = sub.add_parser("continue")
+    p.add_argument("goal", nargs="*")
+    p.add_argument("--wait", type=float, default=45)
+    p.add_argument("--timeout", type=float, default=60)
+    p.set_defaults(func=cmd_continue)
+
+    p = sub.add_parser("autopilot")
+    p.add_argument("--off", action="store_true")
+    p.set_defaults(func=cmd_autopilot)
 
     p = sub.add_parser("task")
     p.add_argument("id")

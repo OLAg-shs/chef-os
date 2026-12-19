@@ -92,6 +92,19 @@ class AgentService:
                     except ValueError as exc:
                         raise ServiceError(400, str(exc))
                     return 200, {"ok": task["status"] not in ("failed", "blocked"), "task": task}
+                if route == "/continue":
+                    extra_goal = str(data.get("goal", "") or "").strip()
+                    try:
+                        task = self.engine.continue_goal(extra_goal)
+                    except ValueError as exc:
+                        code = 409 if "still active" in str(exc) else 400
+                        raise ServiceError(code, str(exc))
+                    return 200, {"ok": task["status"] not in ("failed", "blocked"), "task": task}
+                if route == "/autopilot":
+                    if "enabled" not in data or not isinstance(data["enabled"], bool):
+                        raise ServiceError(400, "enabled must be a boolean")
+                    status = self.engine.set_autopilot(data["enabled"])
+                    return 200, status
                 if route == "/approve":
                     approval_id = str(data.get("approval_id", ""))
                     approve = bool(data.get("approve", False))

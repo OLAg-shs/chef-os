@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Launch Chef OS live ISO in QEMU (BIOS). Works headless and with a GUI.
 # Env: QEMU_DISPLAY=auto|none|gtk|sdl, QEMU_HTTP_PORT=18787, QEMU_SERIAL_LOG=...,
-#      QEMU_MEM=4096, QEMU_SMP=4, QEMU_ACCEL=auto|tcg|kvm, QEMU_EXTRA="..."
+#      QEMU_MEM=4096, QEMU_SMP=4, QEMU_ACCEL=auto|tcg|kvm,
+#      QEMU_HOST_OLLAMA=auto|1|0 (expose host Ollama at guest 10.0.2.100:11434),
+#      QEMU_EXTRA="..."
 set -euo pipefail
 umask 077
 
@@ -44,6 +46,26 @@ mkdir -p "$(dirname "$SERIAL_LOG")"
 rm -f "$SERIAL_LOG"
 (umask 077; : > "$SERIAL_LOG")
 chmod 600 "$SERIAL_LOG"
+
+NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:8787"
+HOST_OLLAMA="${QEMU_HOST_OLLAMA:-auto}"
+if [ "$HOST_OLLAMA" != "0" ]; then
+  if python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1).read(1)' >/dev/null 2>&1; then
+    # cmd: spawns a fresh relay per guest connection (persistent chardevs only handle one connection).
+    if command -v nc >/dev/null 2>&1; then
+      NETDEV="$NETDEV,guestfwd=tcp:10.0.2.100:11434-cmd:nc -N 127.0.0.1 11434"
+      echo "[qemu] host Ollama relay: guest 10.0.2.100:11434 -> host 127.0.0.1:11434 (nc per connection)"
+    elif command -v socat >/dev/null 2>&1; then
+      NETDEV="$NETDEV,guestfwd=tcp:10.0.2.100:11434-cmd:socat - TCP:127.0.0.1:11434"
+      echo "[qemu] host Ollama relay: guest 10.0.2.100:11434 -> host 127.0.0.1:11434 (socat per connection)"
+    else
+      echo "[qemu] WARNING: nc/socat not found; guest cannot reach host Ollama" >&2
+    fi
+  elif [ "$HOST_OLLAMA" = "1" ]; then
+    echo "[qemu] WARNING: QEMU_HOST_OLLAMA=1 but host Ollama is not reachable at 127.0.0.1:11434" >&2
+  fi
+fi
+
 ARGS=(
   -machine pc
   "${ACCEL_ARGS[@]}"
@@ -52,7 +74,7 @@ ARGS=(
   -drive "file=$ISO_PATH,media=cdrom,readonly=on,format=raw"
   -vga std
   -usb -device usb-tablet
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:8787"
+  -netdev "$NETDEV"
   -device e1000,netdev=net0
   -no-reboot
   -serial "file:$SERIAL_LOG"

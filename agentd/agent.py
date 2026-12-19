@@ -10,7 +10,17 @@ import uuid
 from . import policy
 from .tools import TOOL_SCHEMAS
 
-MAX_STEPS = 8
+DEFAULT_MAX_STEPS = 24
+
+
+def _config_int(name, default, low=1, high=100):
+    try:
+        return max(low, min(high, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_STEPS = _config_int("CHEF_MAX_STEPS", DEFAULT_MAX_STEPS)
 
 
 class AgentEngine:
@@ -26,6 +36,7 @@ class AgentEngine:
         self._event_seq = 0
         self._lock = threading.RLock()
         self._db_lock = threading.Lock()
+        self.autopilot = False
         self.started_at = time.time()
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         self._db = sqlite3.connect(db_path, check_same_thread=False)
@@ -132,6 +143,7 @@ class AgentEngine:
             "uptime_seconds": int(time.time() - self.started_at),
             "display": os.environ.get("DISPLAY", ":0"),
             "backend": self.backend.describe(),
+            "autopilot": self.autopilot,
             "system": system,
             "active_tasks": active,
             "last_task": last_task,
@@ -186,6 +198,7 @@ class AgentEngine:
         return {"ok": True, "tasks": tasks}
 
     def health(self):
+        uname = os.uname()
         return {
             "ok": True,
             "service": "chef-agentd",
@@ -193,14 +206,27 @@ class AgentEngine:
             "uptime_seconds": int(time.time() - self.started_at),
             "display": os.environ.get("DISPLAY", ":0"),
             "backend": self.backend.describe(),
+            "kernel": uname.release,
+            "arch": uname.machine,
+            "hostname": uname.nodename,
+            "uid": os.geteuid(),
+            "user": os.environ.get("USER", "root"),
+            "autopilot": self.autopilot,
+            "max_steps": MAX_STEPS,
             "tools": [t["name"] for t in TOOL_SCHEMAS],
             "policy": {"modes": [policy.SAFE, policy.CONFIRM, policy.BLOCKED], "delivery": "per-action gate"},
             "artifacts_dir": self.artifacts_dir,
             "db": self.db_path,
         }
 
+    def set_autopilot(self, enabled):
+        with self._lock:
+            self.autopilot = bool(enabled)
+        self._emit("autopilot_changed", {"enabled": self.autopilot})
+        return {"ok": True, "autopilot": self.autopilot}
+
     # ---------- goal execution ----------
-    def start_goal(self, goal):
+    def start_goal(self, goal, max_steps=None):
         goal = str(goal or "").strip()
         if not goal:
             raise ValueError("goal is required")
@@ -215,6 +241,7 @@ class AgentEngine:
             "steps": [],
             "history": [],
             "pending": None,
+            "max_steps": max_steps or MAX_STEPS,
             "created_at": now,
             "updated_at": now,
         }
@@ -232,6 +259,27 @@ class AgentEngine:
         self._emit("goal_started", {"goal": goal}, task["id"])
         self._drive(task)
         return self._public_task(task)
+
+    def continue_goal(self, extra_goal=""):
+        extra_goal = str(extra_goal or "").strip()
+        if len(extra_goal) > 1000:
+            raise ValueError("continuation prompt too long (max 1000 chars)")
+        with self._lock:
+            last = self._tasks.get(self._last_task_id) if self._last_task_id else None
+            if not last:
+                raise ValueError("no previous task to continue")
+            if last["status"] in ("running", "awaiting_approval"):
+                raise ValueError(f"previous task is still active ({last['status']})")
+            previous_goal = last["goal"]
+            previous_result = str(last.get("result") or "").strip()
+        goal = (
+            "Continue building and improving Chef OS from the previous task. "
+            f"Previous goal: {previous_goal}. "
+            f"Previous result: {previous_result[:500] or '(no result)'}."
+        )
+        if extra_goal:
+            goal += f" Next instruction: {extra_goal}."
+        return self.start_goal(goal[:2000])
 
     def _finalize(self, task, status, result):
         with self._lock:
@@ -272,9 +320,10 @@ class AgentEngine:
 
     def _drive(self, task, preapproved=None):
         first = preapproved
+        limit = task.get("max_steps") or MAX_STEPS
         while True:
-            if len(task["steps"]) >= MAX_STEPS:
-                self._finalize(task, "stopped", f"Step limit ({MAX_STEPS}) reached; last observation kept.")
+            if len(task["steps"]) >= limit:
+                self._finalize(task, "stopped", f"Step limit ({limit}) reached; last observation kept.")
                 return
             if first:
                 tool = first["tool"]
@@ -296,6 +345,8 @@ class AgentEngine:
                     self._finalize(task, "failed", f"Model selected unknown tool: {tool!r}")
                     return
                 pol = policy.classify(tool, args)
+                with self._lock:
+                    autopilot = self.autopilot
                 if pol["level"] == policy.BLOCKED:
                     step = {
                         "thought": thought, "tool": tool, "args": args, "policy": pol,
@@ -306,7 +357,7 @@ class AgentEngine:
                     self._emit("policy_blocked", {"tool": tool, "reason": pol["reason"]}, task["id"])
                     self._finalize(task, "blocked", f"Blocked by policy ({pol['reason']}): {tool}")
                     return
-                if pol["level"] == policy.CONFIRM:
+                if pol["level"] == policy.CONFIRM and not autopilot:
                     approval_id = "apr-" + uuid.uuid4().hex[:10]
                     pending = {
                         "approval_id": approval_id, "task_id": task["id"], "tool": tool,
@@ -324,6 +375,10 @@ class AgentEngine:
                     )
                     self._emit("approval_required", self._public_pending(pending), task["id"])
                     return
+                if pol["level"] == policy.CONFIRM and autopilot:
+                    pol = dict(pol)
+                    pol["auto_approved"] = True
+                    self._emit("autopilot_approved", {"tool": tool, "reason": pol["reason"]}, task["id"])
 
             self._emit("tool_started", {"tool": tool, "args": args}, task["id"])
             result = self._execute(tool, args)

@@ -21,7 +21,7 @@ Chef OS is a reproducible x86_64 live Linux image with an agent runtime and desk
 
 ### ISO (`scripts/build_iso.sh`)
 
-1. Copies `image/overlay/` (init scripts, session launcher, Openbox dark theme/rc, UI/daemon wrappers) into the rootfs.
+1. Copies `image/overlay/` (init scripts, session launcher, Openbox dark theme/rc/menu, tint2 config, `.Xresources`, UI/daemon wrappers) into the rootfs and generates `/usr/share/backgrounds/chef-os.png` via `scripts/make_wallpaper.py`.
 2. Installs `agentd/*.py` to `/usr/local/lib/chef-agent/agentd/` and `ui/*.py` to `/usr/local/lib/chef-os/`.
 3. Builds `build/rootfs.sfs` with `mksquashfs -comp zstd -Xcompression-level 3 -all-root -no-xattrs -repro-time 0`.
 4. Builds `build/initramfs-lts`: BusyBox, musl loader/libc, `/init`, and the pruned module tree, packed with sorted `cpio --format=newc` and `gzip -9 -n` for reproducible ordering.
@@ -63,11 +63,13 @@ Limine (BIOS or UEFI)
        echo CHEF_OS_BOOT_READY userspace=alpine linux=<ver>
   -> chef-session:
        Xorg :0 -ac -nolisten tcp vt1 (modesetting + libinput, logs in /run/chef/)
-       wait for /tmp/.X11-unix/X0; xsetroot #0e1116
-       openbox with /root/.config/openbox/rc.xml + ChefDark theme
+       wait for /tmp/.X11-unix/X0; xsetroot #0a0e17
+       feh --bg-fill /usr/share/backgrounds/chef-os.png; xrdb -merge /root/.Xresources
+       openbox with /root/.config/openbox/rc.xml + menu.xml + ChefDark theme
+       probe http://10.0.2.100:11434/api/tags (QEMU host Ollama relay) and set CHEF_OLLAMA_URL
        chef-agentd (UDS + HTTP + token file + serial announce)
-       tint2 dark bottom panel
-       chef-ui (Tkinter dashboard)
+       tint2 -c /root/.config/tint2/chef-tint2rc (floating dark panel)
+       chef-ui (Tkinter Command Center dashboard)
        echo CHEF_OS: SESSION_READY display=:0 ...
 ```
 
@@ -75,17 +77,19 @@ All writes go to the tmpfs overlay upperdir; the SquashFS root stays read-only a
 
 ## 3. Desktop and UI
 
-- **Window manager**: Openbox, dark theme `ChefDark` (`/root/.themes/ChefDark/openbox-3/themerc`) and `rc.xml` with `focusNew=yes`, window title layout, Alt-F4/Alt-Tab/Alt-F10 bindings, Win+T terminal shortcut.
-- **Panel**: `tint2` using `/usr/share/tint2/horizontal-dark-opaque.tint2rc` (task list, clock, dark palette).
-- **Terminal**: `xterm` with dark foreground/background and DejaVu Sans Mono.
-- **Chef OS Agent Console** (`ui/chef_ui.py`):
-  - header: Chef OS brand, backend/model indicator, `AGENT ONLINE/OFFLINE` status;
-  - SYSTEM: CPU %, process count, RAM %, used/total MB, uptime, load average (`/state` -> `system`);
-  - AGENT TASK: last goal, status (`running`, `awaiting_approval`, `completed`, `failed`, `blocked`, `stopped`), recent steps with pass/fail marks and result summary;
-  - PENDING APPROVALS: action, args, reason, Approve/Reject buttons (calls `POST /approve`);
-  - QUICK ACTIONS: open terminal, force screenshot refresh, status goal, screenshot goal;
-  - LAST SCREENSHOT: 4-second-refreshed thumbnail via `GET /screenshot` with dimensions/size/non-blank metadata;
-  - GOAL / CHAT: free-form goal entry (`POST /goal`) and OUTPUT log.
+- **Window manager**: Openbox, riced `ChefDark` theme (`/root/.themes/ChefDark/openbox-3/themerc`) and `rc.xml` with `focusNew=yes`, dark title layout, Alt-F4/Alt-Tab/Alt-F10 bindings, Win+T / Win+Return terminal shortcut, Win+C dashboard, Win+R root menu, and a custom `menu.xml`.
+- **Wallpaper and palette**: deterministic 1280x800 dark navy/aurora/teal glow wallpaper generated at build time by `scripts/make_wallpaper.py` (pure stdlib PNG); Tokyo-night `.Xresources` palette loaded into the X server; matching Openbox/tint2 colors.
+- **Panel**: floating `tint2` panel using `/root/.config/tint2/chef-tint2rc` (rounded dark backgrounds, task list, right-aligned clock).
+- **Terminal**: `xterm` with dark foreground/background, Tokyo-night colors and DejaVu Sans Mono.
+- **Chef OS Command Center** (`ui/chef_ui.py`):
+  - top bar: Chef OS brand mark, live kernel/arch and root-uid chips, `AGENT ONLINE/OFFLINE` indicator, clock;
+  - sidebar: desktop actions (Open Terminal, Capture Screen), quick goals (System status, Build / continue OS, Take screenshot, Open a terminal), **Autopilot** on/off toggle (`POST /autopilot`), root/session summary;
+  - AGENT TASK: last goal, status pill (`running`, `awaiting_approval`, `completed`, `failed`, `blocked`, `stopped`), step timeline with per-step tool, arguments, pass/fail marks, first stdout line and result summary;
+  - ACTIVITY: timestamped log of goals, continue calls, approvals, autopilot changes and results;
+  - SYSTEM: uptime, load average, CPU and memory percentage bars, kernel, process count, RAM totals;
+  - APPROVALS: pending action, args, reason with Approve/Reject buttons (`POST /approve`);
+  - SCREEN PREVIEW: 5-second-refreshed thumbnail via `GET /screenshot` with dimensions/size/non-blank metadata;
+  - composer: goal entry (`POST /goal` via Run / Enter), **Continue** button (`POST /continue`), and a hint line.
   - A background poll thread keeps network I/O off the Tk main thread; results are marshalled via a queue.
 - **Input stack**: libinput (`40-libinput.conf` from the package) drives the PS/2 mouse/keyboard and the absolute USB tablet exposed by QEMU (`-usb -device usb-tablet`) and VirtualBox (`--mouse usbtablet`). `xdotool` provides XTEST input for agent tools.
 
@@ -106,12 +110,12 @@ Defaults (overridable by flags or env): socket `/run/chef/agent.sock`, artifacts
 
 ### Backends
 
-- **auto** (default): tries local Ollama first (`CHEF_OLLAMA_URL`, default `http://127.0.0.1:11434`; `CHEF_MODEL`, default `qwen2.5:3b`) via `/api/chat` with JSON output/tool_calls support; retries transient failures once; on failure falls back to the deterministic heuristic planner. No Ollama is bundled in the image.
+- **auto** (default): tries local Ollama first (`CHEF_OLLAMA_URL`, default `http://127.0.0.1:11434`) via `/api/chat` with JSON output/tool_calls support; selects `CHEF_MODEL` if set and available, otherwise resolves an installed model from `/api/tags` (preferring `llama3.2:latest`, then `qwen3.5:4b`, `chef-lab-agent:latest`, else the first listed); requests disable thinking for qwen3/chef-lab models, keeps the model loaded (`keep_alive=10m`), uses `CHEF_MODEL_TIMEOUT` (default 90 s, clamped 10–300 s), and retries transient failures once; on failure falls back to the deterministic heuristic planner. No Ollama is bundled in the image.
 - **openai**: OpenAI-compatible `/chat/completions` server, enabled only when `CHEF_OPENAI_BASE` is set or `--backend openai` is chosen. Optional `CHEF_OPENAI_API_KEY`, `CHEF_OPENAI_MODEL`.
-- **heuristic**: deterministic goal-to-tool planner used for offline verification and fallback. Handles terminal launch, system status, disk space, screenshot, mouse move/click, keyboard text, and defaults to `uname -a; uptime` then summarizes the last tool result.
+- **heuristic**: deterministic goal-to-tool planner used for offline verification and fallback. Handles terminal launch, system status, disk space, screenshot, mouse move/click, keyboard text, a build/continue OS iteration (inspect kernel/memory/disk, write `/root/chef-workspace/os-build/PLAN.md`, verify it, capture a screenshot), and defaults to `uname -a; uptime` then summarizes the last tool result.
 - **ollama / openai** selections still fall back to heuristic on connection/parse errors.
 
-The model system prompt requires exactly one JSON object per step: `{"thought": "...", "tool": "<name>", "args": {...}}` or `{"thought": "...", "final": "..."}`. Tool names are validated against the schema set. `MAX_STEPS = 8` per task; exceeding it ends the task with status `stopped`.
+The model system prompt requires exactly one JSON object per step: `{"thought": "...", "tool": "<name>", "args": {...}}` or `{"thought": "...", "final": "..."}`. Tool names are validated against the schema set. `MAX_STEPS = 24` per task by default (`CHEF_MAX_STEPS`, clamped 1–100); exceeding it ends the task with status `stopped`.
 
 ### Tools
 
@@ -130,6 +134,8 @@ The model system prompt requires exactly one JSON object per step: `{"thought": 
 
 - `POST /goal` creates a task row, then `AgentEngine._drive` runs synchronously in the request thread: ask backend -> normalize action -> classify policy -> pause for approval (`confirm`) or terminate (`blocked`) or execute tool -> append step -> repeat until `final`, step limit, or policy stop. A blocked tool is recorded as a failed step and the task ends with status `blocked`.
 - On `confirm`, the task status becomes `awaiting_approval`, the pending action is stored in memory and in SQLite `approvals`; `POST /approve` resumes the loop with the exact stored action (approved) or records a rejection step and continues (rejected).
+- `POST /continue` starts a new task built from the previous task's goal and result (plus an optional `goal` instruction), returning 409 if the previous task is still running/awaiting approval.
+- `POST /autopilot {"enabled": bool}` toggles session-wide Autopilot (default off). When on, `_drive` executes `confirm`-class actions directly with `policy.auto_approved=true` and emits `autopilot_approved`; `blocked` actions remain blocked, direct `POST /tool` still refuses `confirm` with 409 (approval-free execution applies only to goal-loop steps), and `/autopilot` requires a JSON boolean.
 - Every state change emits a structured event `{seq, ts, kind, task_id, data}` (kinds include `agent_online`, `goal_started`, `approval_required`, `approval_granted`, `approval_rejected`, `tool_started`, `tool_completed`, `artifact_created`, `policy_blocked`, `task_finished`). Events are kept in a bounded in-memory ring (500) and served by `GET /events?since=<seq>`.
 - SQLite tables: `tasks(id, goal, status, result, created_at, updated_at)`, `steps(id, task_id, idx, thought, tool, args, policy, result, created_at)`, `approvals(id, task_id, tool, args, reason, status, created_at, resolved_at)`, `artifacts(id, task_id, kind, path, meta, created_at)`. `GET /history?limit=N` returns recent tasks with their steps and artifacts for replay/debugging. The DB lives at `/run/chef/agent.db` (tmpfs overlay; per-boot history).
 
@@ -147,13 +153,15 @@ All HTTP endpoints require `Authorization: Bearer <token>` (or `X-Chef-Token`); 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health`, `/healthz` | liveness, version, backend, tools, policy modes, paths |
-| GET | `/state` | full snapshot: system stats, backend, active/last task, pending approvals, last screenshot/UI state, recent events |
+| GET | `/health`, `/healthz` | liveness, version, backend, live kernel/arch/hostname, `uid`/`user`, `autopilot`, `max_steps`, tools, policy modes, paths |
+| GET | `/state` | full snapshot: system stats, backend, `autopilot`, active/last task, pending approvals, last screenshot/UI state, recent events |
 | GET | `/events?since=N` | structured events after sequence N |
 | GET | `/history?limit=N` | SQLite task/step/artifact history |
 | GET | `/screenshot` | triggers a fresh capture and returns PNG bytes |
 | GET | `/task/<id>` | task with steps (also used by host poller) |
 | POST | `/goal` | `{goal}`; runs the agent loop, returns task; may pause `awaiting_approval` |
+| POST | `/continue` | `{goal?}`; continues the previous task with its goal/result context, returns task |
+| POST | `/autopilot` | `{enabled: bool}`; toggles session auto-approval for `confirm` actions |
 | POST | `/approve` | `{approval_id, approve}`; resumes or rejects a pending approval |
 | POST | `/capture_screen` | capture tool wrapper returning metadata |
 | POST | `/tool` | `{tool, args}`; direct safe-tool invocation only (confirm -> 409, blocked -> 403) |
@@ -164,19 +172,20 @@ All HTTP endpoints require `Authorization: Bearer <token>` (or `X-Chef-Token`); 
 
 A bash wrapper around an embedded Python 3 stdlib client. Token resolution: `--token` > `CHEF_AGENT_TOKEN` > `CHEF_AGENT_TOKEN_FILE` / `/run/chef/agent.token` > last `CHEF_AGENT_HTTP_TOKEN=` line in the serial log. Default URL `http://127.0.0.1:18787` (host port `CHEF_AGENT_PORT`/`QEMU_HTTP_PORT`, guest 8787), serial log `build/qemu-serial.log`.
 
-Subcommands: `serial-tail [-n N] [-f]`, `token`, `health`, `wait --timeout`, `state`, `events [--since]`, `history [--limit]`, `screenshot [path]`, `capture`, `goal <text...> [--wait SECONDS]` (exits 0 only on `completed`), `task <id>`, `approve <id> [--reject]`, `tool <name> [json-args]`, `mouse x y [--action ...] [--button N]`, `keyboard --text ... | --keys ...`, `ui-state`. Global options `--url`, `--token`, `--serial` precede the subcommand.
+Subcommands: `serial-tail [-n N] [-f]`, `token`, `health`, `wait --timeout`, `state`, `events [--since]`, `history [--limit]`, `screenshot [path]`, `capture`, `goal <text...> [--wait SECONDS]` (exits 0 only on `completed`), `continue [text...] [--wait]` (waits while running, exits 0 only on `completed`), `autopilot [--off]`, `task <id>`, `approve <id> [--reject]`, `tool <name> [json-args]`, `mouse x y [--action ...] [--button N]`, `keyboard --text ... | --keys ...`, `ui-state`. Global options `--url`, `--token`, `--serial` precede the subcommand.
 
 ## 6. QEMU and verification
 
-`scripts/run_qemu.sh` (env: `QEMU_DISPLAY=auto|none|gtk|sdl`, `QEMU_HTTP_PORT=18787`, `QEMU_SERIAL_LOG`, `QEMU_MEM=4096`, `QEMU_SMP=4`, `QEMU_ACCEL=auto|tcg|kvm`, `QEMU_UEFI=0|1`, `QEMU_EXTRA`):
+`scripts/run_qemu.sh` (env: `QEMU_DISPLAY=auto|none|gtk|sdl`, `QEMU_HTTP_PORT=18787`, `QEMU_SERIAL_LOG`, `QEMU_MEM=4096`, `QEMU_SMP=4`, `QEMU_ACCEL=auto|tcg|kvm`, `QEMU_UEFI=0|1`, `QEMU_HOST_OLLAMA=auto|1|0`, `QEMU_EXTRA`):
 
 - machine `pc`, `-vga std`, `-usb -device usb-tablet`, `-device e1000,netdev=net0`, user networking with `hostfwd=tcp:127.0.0.1:18787-:8787`;
+- with `QEMU_HOST_OLLAMA` auto/1 and host Ollama reachable at `127.0.0.1:11434`, appends `guestfwd=tcp:10.0.2.100:11434-cmd:nc -N 127.0.0.1 11434` (fallback `socat`, warning if neither is installed) so the guest reaches the host model server through a fresh relay per connection; `QEMU_HOST_OLLAMA=0` disables it;
 - KVM if `/dev/kvm` is readable/writable and not overridden, otherwise `-accel tcg,thread=multi -cpu max`;
 - serial to a file (`-serial file:...`), monitor disabled, `-display none|gtk|sdl` (`auto` picks gtk when a display is present, else none);
 - `QEMU_UEFI=1` attaches OVMF code (read-only pflash) + a copied vars pflash; default uses SeaBIOS;
 - `-L` picks the QEMU data directory containing `bios.bin` from available prefixes (host/user-space fallback); a harmless `kvmvapic.bin` missing warning may appear with the partial user-space share.
 
-`scripts/verify.sh` boots headless (`QEMU_DISPLAY=none`, TCG by default), waits up to `VERIFY_BOOT_TIMEOUT` (300 s) for `SESSION_READY` in serial, then runs: health check; compositor/dashboard/window/process assertions; non-blank PNG capture (dimensions, size, stddev); absolute mouse move (`317,241`) verified via UI state; opening a terminal through a goal and typing `echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt` via `input_keyboard` plus `Return`, verified by reading the file through `run_shell`; two test goals asserting `completed`; policy probes (safe `df -h /` ok, `rm -rf /tmp/...` gets approval gate, `rm -rf /` blocked, unlisted `find -delete`, credential path with `/./`, glob and input-redirection expansion, env-prefix assignment, out-of-workspace cwd, token-file read, recursive search not leaking credential files); SQLite history presence and screenshot artifact; final state snapshot. QEMU is killed on exit via trap.
+`scripts/verify.sh` boots headless (`QEMU_DISPLAY=none`, TCG by default, `QEMU_HOST_OLLAMA=0` for determinism), waits up to `VERIFY_BOOT_TIMEOUT` (300 s) for `SESSION_READY` in serial, then runs (9 groups): health check including kernel/root-uid/autopilot/max_steps assertions; compositor/dashboard/window/process assertions; non-blank PNG capture (dimensions, size, stddev); absolute mouse move (`317,241`) verified via UI state; opening a terminal through a goal and typing `echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt` via `input_keyboard` plus `Return`, verified by reading the file through `run_shell`; two test goals asserting `completed`; build/continue goals asserting a completed build iteration, the agent-created `/root/chef-workspace/os-build/PLAN.md`, `POST /continue`, and `POST /autopilot` on/off state; policy probes (safe `df -h /` ok, `rm -rf /tmp/...` gets approval gate, `rm -rf /` blocked, unlisted `find -delete`, credential path with `/./`, glob and input-redirection expansion, env-prefix assignment, out-of-workspace cwd, token-file read, recursive search not leaking credential files); SQLite history presence and screenshot artifact; final state snapshot. QEMU is killed on exit via trap.
 
 ## 7. VirtualBox guide
 
@@ -223,7 +232,8 @@ Notes and troubleshooting:
 
 - **Single-user prototype trust model**: automatic root GUI login (`tty1`), passwordless root serial shell (`ttyS0`), no display manager auth, Xorg local socket with `-ac` on `-nolisten tcp`. Anyone with console/serial access is root. Not suitable as-is for multi-user or exposed hosts.
 - **Agent API**: random 192-bit bearer token per boot, written 0600 in tmpfs and announced on serial for host tooling. HTTP is plaintext and bound to `0.0.0.0:8787` inside the guest so NAT port-forwarding works; host forwarding defaults to `127.0.0.1:18787`. Do not expose the guest or forwarded port beyond the host. The Unix socket is root-only (0600) and has no token. The serial log itself contains the token; `run_qemu.sh`/`verify.sh` use `umask 077` and pre-create the serial log mode `0600`, and `verify.sh` keeps `build/verify` mode `0700` with freshly recreated artifacts mode `0600`. Treat the serial log and any API token as root-equivalent secrets.
-- **Policy is not a sandbox**: shell execution runs as root, and the classifier is a read-only allowlist (fail-closed to `confirm`) plus blocklist regexes. `input_mouse`/`input_keyboard` are safe-class perception/input actions by design, so typing or clicking inside a focused terminal can execute commands without an approval prompt; the bearer token holder is therefore effectively root-equivalent inside the guest, just as a console user is. Approval prompts are a guardrail for routine agent autonomy, not a boundary against a malicious token holder or model. A motivated model/user can still find legitimate shell/mutating paths to approve; explicit user approval is the control for mutating actions, and blocked patterns are best-effort guardrails. SSH/Tailscale/remote model endpoints are optional and disabled unless configured; do not enable them on untrusted networks without adding OS-level isolation. If an OpenAI-compatible remote backend is configured, the goal and tool observations (including shell output and UI metadata; screenshots stay local unless the backend request includes them—it currently sends text only) leave the guest to that endpoint; local Ollama or heuristic keeps data in the VM.
+- **Policy is not a sandbox**: shell execution runs as root, and the classifier is a read-only allowlist (fail-closed to `confirm`) plus blocklist regexes. `input_mouse`/`input_keyboard` are safe-class perception/input actions by design, so typing or clicking inside a focused terminal can execute commands without an approval prompt; the bearer token holder is therefore effectively root-equivalent inside the guest, just as a console user is. Approval prompts are a guardrail for routine agent autonomy, not a boundary against a malicious token holder or model. **Autopilot** (`POST /autopilot`) is an explicit session-level opt-in, default off, that auto-approves `confirm`-class actions while never executing `blocked` ones; it resets on reboot and any token holder can enable it. A motivated model/user can still find legitimate shell/mutating paths to approve; explicit user approval (or deliberate Autopilot) is the control for mutating actions, and blocked patterns are best-effort guardrails. SSH/Tailscale/remote model endpoints are optional and disabled unless configured; do not enable them on untrusted networks without adding OS-level isolation. If an OpenAI-compatible remote backend is configured, the goal and tool observations (including shell output and UI metadata; screenshots stay local unless the backend request includes them—it currently sends text only) leave the guest to that endpoint; local Ollama, the QEMU host Ollama relay (guest -> host loopback only), or heuristic keeps data local to the host/VM.
+- **Host Ollama relay**: `run_qemu.sh` only enables `guestfwd` when host `127.0.0.1:11434` is reachable and `QEMU_HOST_OLLAMA != 0`; the relay target is fixed to host loopback `127.0.0.1:11434`, so the guest cannot reach other host services through it. The relay exposes the host's local Ollama HTTP API (not only `/api/chat`, but also model listing/pull/delete endpoints), so leave `QEMU_HOST_OLLAMA=0` or set a custom `CHEF_OLLAMA_URL` in the guest (`CHEF_DETECT_HOST_OLLAMA=0` skips auto-detection) when that is not desired. The `nc`/`socat` relay command is a host-side process spawned by QEMU per guest connection; the guest model endpoint sees the goal text and tool observations sent to Ollama, same as a local Ollama server.
 - **Heuristic fallback** is deterministic and limited to common demo/verification goals; connect a local Ollama or OpenAI-compatible endpoint for general reasoning. Model calls are retried once then fall back.
 - **Rootfs package scripts skipped**: `apk --no-scripts` avoids post-install script execution requirements during unprivileged builds; the session/init scripts perform the needed runtime setup. ImageMagic, fontconfig and udev caches generate at boot into the writable overlay.
 - **Not implemented by design (kept minimal)**: persistence, multi-user accounts, SSH/Tailscale packages, GUI session manager, sandboxed tool execution, 32-bit UEFI, Secure Boot signing.

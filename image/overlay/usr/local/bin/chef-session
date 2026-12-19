@@ -32,7 +32,13 @@ if [ ! -S /tmp/.X11-unix/X0 ]; then
 fi
 log "Xorg ready on :0"
 
-xsetroot -solid '#0e1116' >/dev/null 2>&1 || true
+xsetroot -solid '#0a0e17' >/dev/null 2>&1 || true
+if [ -f /usr/share/backgrounds/chef-os.png ]; then
+  feh --bg-fill /usr/share/backgrounds/chef-os.png >/dev/null 2>&1 || true
+fi
+if [ -f /root/.Xresources ] && command -v xrdb >/dev/null 2>&1; then
+  xrdb -merge /root/.Xresources >/dev/null 2>&1 || true
+fi
 /usr/bin/openbox --config-file /root/.config/openbox/rc.xml >/run/chef/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
@@ -43,6 +49,27 @@ for arg in $(cat /proc/cmdline); do
     chef.agent_http=*) HTTP_BIND="${arg#chef.agent_http=}" ;;
   esac
 done
+
+# If the QEMU host relay (guestfwd 10.0.2.100:11434) exposes host Ollama, use it
+# unless the operator pinned CHEF_OLLAMA_URL explicitly.
+OLLAMA_PINNED=0
+if [ -n "${CHEF_OLLAMA_URL:-}" ]; then
+  OLLAMA_PINNED=1
+else
+  export CHEF_OLLAMA_URL="http://127.0.0.1:11434"
+fi
+if [ "$OLLAMA_PINNED" = "0" ] && [ "${CHEF_DETECT_HOST_OLLAMA:-1}" = "1" ]; then
+  i=0
+  while [ "$i" -lt 3 ]; do
+    if python3 -c 'import sys,urllib.request; sys.exit(0 if urllib.request.urlopen("http://10.0.2.100:11434/api/tags", timeout=0.5).status == 200 else 1)' 2>/dev/null; then
+      export CHEF_OLLAMA_URL="http://10.0.2.100:11434"
+      log "host Ollama relay detected at $CHEF_OLLAMA_URL"
+      break
+    fi
+    sleep 0.3
+    i=$((i + 1))
+  done
+fi
 
 /usr/local/bin/chef-agentd \
   --socket /run/chef/agent.sock \
@@ -65,11 +92,11 @@ if [ ! -S /run/chef/agent.sock ]; then
   tail -n 5 /run/chef/agentd.log > /dev/console 2>/dev/null || true
 fi
 
-# Dark status bar (tint2 ships a dark opaque default theme).
-if [ -f /usr/share/tint2/horizontal-dark-opaque.tint2rc ]; then
-  tint2 -c /usr/share/tint2/horizontal-dark-opaque.tint2rc >/run/chef/tint2.log 2>&1 &
+# Riced floating dark panel.
+if [ -f /root/.config/tint2/chef-tint2rc ]; then
+  tint2 -c /root/.config/tint2/chef-tint2rc >/run/chef/tint2.log 2>&1 &
 else
-  tint2 >/run/chef/tint2.log 2>&1 &
+  tint2 -c /usr/share/tint2/horizontal-dark-opaque.tint2rc >/run/chef/tint2.log 2>&1 &
 fi
 
 /usr/local/bin/chef-ui >/run/chef/ui.log 2>&1 &
