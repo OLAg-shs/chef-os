@@ -6,6 +6,8 @@ Chef OS is a reproducible x86_64 live Linux image with an agent runtime and desk
 
 | Target | Script | Output |
 | --- | --- | --- |
+| `make doctor` | `scripts/check_deps.sh` | host check: tools, Limine files, KVM, free disk space |
+| `make start` | `scripts/check_deps.sh` + `make run-qemu` | check host, build ISO, boot QEMU |
 | `make rootfs` | `scripts/build_rootfs.sh` | `build/rootfs` (Alpine rootfs), `build/kernel/vmlinuz-lts`, `build/module-files.txt`, `build/.rootfs-ready` |
 | `make iso` | `scripts/build_iso.sh` | `dist/chef-os.iso`, `build/rootfs.sfs`, `build/initramfs-lts`, `build/iso_root` |
 | `make run-qemu` | `scripts/run_qemu.sh` | boots ISO in QEMU, serial to `build/qemu-serial.log` |

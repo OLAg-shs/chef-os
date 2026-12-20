@@ -4,21 +4,65 @@ Chef OS is a reproducible, bootable x86_64 **Linux-based Agentic OS** (BIOS + UE
 
 The previous bare-metal C research kernel is preserved under `archive/baremetal-c/` and is not part of the active build.
 
-## Quick start
+## Quick start (test it on your machine)
+
+You need a Linux x86_64 host. The ISO is not stored in Git (it is ~1.9 GB), so you build it locally with these steps. No root is needed for the build.
+
+### 1. Install host tools
+
+```bash
+# Arch / Omarchy
+sudo pacman -S --needed qemu-full xorriso squashfs-tools mtools cpio curl tar gzip python3 unzip edk2-ovmf
+# Debian / Ubuntu
+sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso squashfs-tools mtools cpio curl tar gzip python3 unzip ovmf
+# Fedora
+sudo dnf install -y qemu-system-x86 xorriso squashfs-tools mtools cpio curl tar gzip python3 unzip edk2-ovmf
+# Alpine
+sudo apk add qemu-system-x86_64 xorriso squashfs-tools mtools cpio curl tar gzip python3 unzip ovmf
+```
+
+### 2. Get the Limine bootloader files
+
+```bash
+bash scripts/fetch_limine.sh   # downloads Limine v12.12.0 into ~/tools/limine
+```
+
+If you already have the files (`BOOTX64.EFI`, `limine-bios-cd.bin`, `limine-bios.sys`, `limine-uefi-cd.bin`), set `LIMINE_DIR=/path/to/those/files` instead. Tools in `$HOME/tools` (or `CHEF_TOOLS`) are found automatically.
+
+### 3. Check your machine
+
+```bash
+make doctor    # verifies tools, Limine files, KVM and free disk space (~5 GB needed)
+```
+
+### 4. Build and boot
+
+```bash
+make start     # runs doctor, builds dist/chef-os.iso and boots it in QEMU
+```
+
+`make start` opens a QEMU window when `DISPLAY` is set (GTK). Without a display it boots headless and writes the serial log to `build/qemu-serial.log`. You can also run the steps separately:
 
 ```bash
 make iso        # build dist/chef-os.iso (hybrid BIOS/UEFI, Alpine rootfs + embedded llama.cpp + pinned GGUF + agentd + UI)
-make run-qemu   # boot in QEMU (GTK/SDL if DISPLAY is set, otherwise headless with serial log)
-make verify     # boot headless QEMU and run the end-to-end offline model/GUI/input/agent checks
-make smoke      # boot headless QEMU and run the quick desktop input smoke check
-make clean      # remove build/ and dist/
+make run-qemu   # boot the ISO in QEMU (GTK/SDL if DISPLAY is set, otherwise headless)
 ```
 
-Lite ISO (no model baked in; attach a model disk or set `CHEF_MODEL_PATH`): `CHEF_BAKE_MODEL=0 make iso`. Attach a GGUF disk read-only with `QEMU_MODEL_DISK=/path/to/models.img make run-qemu` (the disk can be ext4/vfat/exfat/ntfs3, formatted as a raw image; the supervisor scans `/dev/vd*` and `/dev/sd*` read-only).
+### 5. Automated checks (optional)
 
-Requirements: Linux x86_64 host, `bash`, `xorriso`, `mtools`, `squashfs-tools`, `cpio`, `gzip`, `curl`, `tar`, `python3`, a QEMU binary with a BIOS/OVMF firmware, and the prebuilt Limine files (`BOOTX64.EFI`, `limine-bios-cd.bin`, `limine-bios.sys`, `limine-uefi-cd.bin`). On this server the user-space toolchain is auto-detected from `$HOME/tools` (`/home/bronsoftlab/tools` here; QEMU, xorriso, mtools, Limine); override with `CHEF_TOOLS=...` or put the tools on `PATH` / `LIMINE_DIR`.
+```bash
+make smoke      # quick headless boot + desktop input check
+timeout 600 make verify   # full headless end-to-end model/GUI/input/agent check (about 4 min without KVM)
+make clean      # remove build/ and dist/ (old ISO and all caches)
+```
 
-A fresh `make rootfs` / `make iso` downloads fixed Alpine v3.21 bootstrap artifacts and pinned `llama.cpp`/OpenSSL packages from Alpine edge into `build/cache/` (network required once; the rootfs is cached in `build/rootfs`, force a rebuild with `FORCE_ROOTFS=1`). `make iso` also downloads and SHA-256-verifies the pinned `qwen2.5-1.5b-instruct-q4_k_m.gguf` (~1.1 GB) into `build/cache/models/` when `CHEF_BAKE_MODEL=1` (default); the resulting ISO is ~1.9 GB.
+Notes:
+
+- First build downloads Alpine v3.21 bootstrap artifacts, pinned `llama.cpp`/OpenSSL packages from Alpine edge, and the pinned `qwen2.5-1.5b-instruct-q4_k_m.gguf` model (~1.1 GB, SHA-256 checked) into `build/cache/`. Later builds reuse that cache. The resulting ISO is ~1.9 GB.
+- Old ISO or stale cache: `make clean` removes `build/` and `dist/`; `FORCE_ROOTFS=1 make iso` rebuilds only the rootfs but keeps downloaded files.
+- Lite ISO (no model baked in; attach a model disk or set `CHEF_MODEL_PATH`): `CHEF_BAKE_MODEL=0 make iso`. Attach a GGUF disk read-only with `QEMU_MODEL_DISK=/path/to/models.img make run-qemu` (the disk can be ext4/vfat/exfat/ntfs3, formatted as a raw image; the supervisor scans `/dev/vd*` and `/dev/sd*` read-only).
+- QEMU uses KVM automatically when `/dev/kvm` is readable and writable; otherwise it uses software emulation (TCG), which is slower. UEFI boot with OVMF: `QEMU_UEFI=1 make run-qemu`.
+- Host dev-server ports: `run_qemu.sh` forwards `127.0.0.1:<port>` to the guest for `QEMU_DEV_PORTS` (default `18000,18080`). If those host ports are busy, pass other free ports with `QEMU_DEV_PORTS=19000,19080 make run-qemu`.
 
 `make verify` takes about 4 minutes under TCG on this server (no `/dev/kvm` access for the current user; `run_qemu.sh` uses KVM automatically when accessible). Set `VERIFY_SKIP_BUILD=1` to reuse the existing ISO and `QEMU_UEFI=1` to boot through OVMF instead of SeaBIOS (both paths pass verify).
 
@@ -47,6 +91,8 @@ Full design, API, policy model, trust model and VirtualBox instructions: [`docs/
 ```
 Makefile                 make iso|rootfs|run-qemu|verify|clean
 scripts/
+  check_deps.sh          host requirement check (also: make doctor)
+  fetch_limine.sh        download pinned Limine bootloader files into ~/tools/limine
   build_rootfs.sh        reproducible Alpine rootfs + module pruning
   build_iso.sh           SquashFS + initramfs + wallpaper + Limine hybrid ISO
   make_wallpaper.py      deterministic stdlib PNG wallpaper generator
