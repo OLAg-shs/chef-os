@@ -33,8 +33,9 @@ if [ -x /usr/local/bin/chef-modeld ]; then
 fi
 
 # Xorg on the primary VT. -nolisten tcp keeps X local to the VM; -ac avoids
-# needing an xauth cookie in this single-user live image.
-Xorg :0 -ac -nolisten tcp vt1 -logfile /run/chef/xorg.log >/run/chef/xorg.out 2>&1 &
+# needing an xauth cookie; -noreset keeps input devices alive across short-lived
+# clients like xsetroot/xrdb during session startup.
+Xorg :0 -ac -noreset -nolisten tcp vt1 -logfile /run/chef/xorg.log >/run/chef/xorg.out 2>&1 &
 XORG_PID=$!
 
 i=0
@@ -49,14 +50,14 @@ if [ ! -S /tmp/.X11-unix/X0 ]; then
 fi
 log "Xorg ready on :0"
 
-xsetroot -solid '#090414' >/dev/null 2>&1 || true
+xsetroot -solid '#1c1c1f' >/dev/null 2>&1 || true
 if [ -f /root/.Xresources ] && command -v xrdb >/dev/null 2>&1; then
   xrdb -merge /root/.Xresources >/dev/null 2>&1 || true
 fi
 /usr/bin/openbox --config-file /root/.config/openbox/rc.xml >/run/chef/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
-# Purple-glass compositing (rounded corners, translucency, soft shadows).
+# Charcoal-glass compositing (rounded corners, translucency, soft shadows).
 if [ -x /usr/bin/picom ]; then
   /usr/bin/picom --config /root/.config/picom/picom.conf >/run/chef/picom.log 2>&1 &
   PICOM_PID=$!
@@ -73,11 +74,17 @@ fi
 HTTP_BIND="127.0.0.1:8787"
 BOOT_OLLAMA_URL=""
 DETECT_HOST_OLLAMA="${CHEF_DETECT_HOST_OLLAMA:-0}"
+DEV_PORTS="${CHEF_DEV_FORWARD_PORTS:-18000,18080}"
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     chef.agent_http=*) HTTP_BIND="${arg#chef.agent_http=}" ;;
     chef.ollama_url=*) BOOT_OLLAMA_URL="${arg#chef.ollama_url=}" ;;
     chef.detect_host_ollama=*) DETECT_HOST_OLLAMA="${arg#chef.detect_host_ollama=}" ;;
+    chef.vision_base=*) export CHEF_VISION_BASE="${arg#chef.vision_base=}" ;;
+    chef.vision_model=*) export CHEF_VISION_MODEL="${arg#chef.vision_model=}" ;;
+    chef.vision_key=*) export CHEF_VISION_API_KEY="${arg#chef.vision_key=}" ;;
+    chef.vision_key_file=*) export CHEF_VISION_KEY_FILE="${arg#chef.vision_key_file=}" ;;
+    chef.dev_ports=*) DEV_PORTS="${arg#chef.dev_ports=}" ;;
   esac
 done
 
@@ -155,6 +162,8 @@ case "$OLLAMA_URL" in
     ;;
 esac
 
+export CHEF_DEV_FORWARD_PORTS="$DEV_PORTS"
+
 /usr/local/bin/chef-agentd \
   --socket /run/chef/agent.sock \
   --artifacts /run/chef/artifacts \
@@ -176,7 +185,7 @@ if [ ! -S /run/chef/agent.sock ]; then
   tail -n 5 /run/chef/agentd.log > /dev/console 2>/dev/null || true
 fi
 
-# Riced floating purple-glass top panel.
+# Floating charcoal / cream / pink top panel.
 if [ -f /root/.config/tint2/chef-tint2rc ]; then
   tint2 -c /root/.config/tint2/chef-tint2rc >/run/chef/tint2.log 2>&1 &
 else

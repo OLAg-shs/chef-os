@@ -1,11 +1,11 @@
 * {
-  bg: #0d0618f2;
-  bg-alt: #1a1030f2;
-  fg: #ede9fe;
-  muted: #a78bfa;
-  accent: #c084fc;
-  accent2: #f472b6;
-  cyan: #67e8f9;
+  bg: #1b1b1ff2;
+  bg-alt: #26262bf2;
+  fg: #efe6cf;
+  muted: #9a9386;
+  accent: #c2678c;
+  accent2: #d98cae;
+  cream: #efe6cf;
 }
 
 window {
@@ -26,7 +26,7 @@ mainbox {
 inputbar {
   background-color: @bg-alt;
   border: 1px;
-  border-color: #6d28d9cc;
+  border-color: #4a4a52cc;
   border-radius: 14px;
   padding: 12px 14px;
   spacing: 10px;
@@ -65,10 +65,10 @@ element {
 }
 
 element selected.normal {
-  background-color: #6d28d9e6;
-  text-color: #ffffff;
+  background-color: #c2678ce6;
+  text-color: #f7f0de;
   border: 1px;
-  border-color: @accent;
+  border-color: @cream;
 }
 
 element-icon {

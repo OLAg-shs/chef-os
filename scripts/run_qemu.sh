@@ -3,6 +3,7 @@
 # Env: QEMU_DISPLAY=auto|none|gtk|sdl, QEMU_HTTP_PORT=18787, QEMU_SERIAL_LOG=...,
 #      QEMU_MEM=4096, QEMU_SMP=4, QEMU_ACCEL=auto|tcg|kvm,
 #      QEMU_HOST_OLLAMA=0|1|auto (expose host Ollama at guest 10.0.2.100:11434; off unless set),
+#      QEMU_DEV_PORTS="18000,18080" (guest dev-server ports forwarded to host 127.0.0.1),
 #      QEMU_MODEL_DISK=path/to/gguf-disk.img (attached read-only via virtio),
 #      QEMU_EXTRA="..."
 set -euo pipefail
@@ -49,6 +50,47 @@ rm -f "$SERIAL_LOG"
 chmod 600 "$SERIAL_LOG"
 
 NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:8787"
+DEV_PORTS="${QEMU_DEV_PORTS:-18000,18080}"
+DEV_PORT_LIST=""
+port_busy() {
+  python3 - "$1" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(0)
+finally:
+    s.close()
+sys.exit(1)
+PY
+}
+for spec in ${DEV_PORTS//,/ }; do
+  case "$spec" in
+    *-*)
+      lo="${spec%-*}"; hi="${spec#*-}"
+      if ! [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || [ "$lo" -lt 1 ] || [ "$hi" -gt 65535 ] || [ "$lo" -gt "$hi" ]; then
+        echo "[qemu] invalid QEMU_DEV_PORTS entry: $spec" >&2; exit 1
+      fi
+      range_ports=$(seq "$lo" "$hi")
+      ;;
+    *)
+      if ! [[ "$spec" =~ ^[0-9]+$ ]] || [ "$spec" -lt 1 ] || [ "$spec" -gt 65535 ]; then
+        echo "[qemu] invalid QEMU_DEV_PORTS entry: $spec" >&2; exit 1
+      fi
+      range_ports="$spec"
+      ;;
+  esac
+  for p in $range_ports; do
+    if port_busy "$p"; then
+      echo "[qemu] dev port $p is already in use on host 127.0.0.1; set QEMU_DEV_PORTS to free ports (and pass chef.dev_ports=... in the guest)" >&2
+      exit 1
+    fi
+    NETDEV="$NETDEV,hostfwd=tcp:127.0.0.1:${p}-:${p}"
+    DEV_PORT_LIST="${DEV_PORT_LIST:+$DEV_PORT_LIST,}$p"
+  done
+done
 HOST_OLLAMA="${QEMU_HOST_OLLAMA:-0}"
 if [ "$HOST_OLLAMA" != "0" ]; then
   if python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1).read(1)' >/dev/null 2>&1; then
@@ -134,4 +176,7 @@ if [ -n "${QEMU_EXTRA:-}" ]; then
 fi
 
 echo "[qemu] iso=$ISO_PATH display=$MODE serial=$SERIAL_LOG http=127.0.0.1:${HTTP_PORT}->guest:8787"
+if [ -n "$DEV_PORT_LIST" ]; then
+  echo "[qemu] dev server ports forwarded 127.0.0.1:<port> -> guest:<port>: $DEV_PORT_LIST (pass chef.dev_ports=$DEV_PORT_LIST on the guest cmdline if you change the default)"
+fi
 exec qemu-system-x86_64 "${ARGS[@]}" "$@"

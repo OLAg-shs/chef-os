@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Chef Terminal
-Comment=Open a purple glass terminal
-Exec=xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1
+Comment=Open a charcoal terminal
+Exec=xterm -title 'Chef Terminal' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1
 Icon=utilities-terminal
 Terminal=false
 Categories=System;TerminalEmulator;

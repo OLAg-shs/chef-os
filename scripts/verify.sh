@@ -130,6 +130,10 @@ print(f"[verify] screenshot {w}x{h}, {len(png)} bytes, stddev={res.get('stddev')
 PY
 PASS=$((PASS + 1))
 
+log "running quick desktop input smoke check"
+bash "$ROOT_DIR/scripts/vm_smoke.sh" --attach || fail "desktop input smoke check failed"
+PASS=$((PASS + 1))
+
 log "injecting absolute mouse movement"
 bash "$CTL" --serial "$SERIAL_LOG" mouse 317 241 --action move >"$OUT_DIR/mouse.json" || fail "input_mouse failed"
 bash "$CTL" --serial "$SERIAL_LOG" ui-state >"$OUT_DIR/ui-state-mouse.json" || fail "read_ui_state after mouse failed"
@@ -370,6 +374,33 @@ bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"search","path":"/et
 if grep -q '/etc/shadow' "$OUT_DIR/policy-search.json"; then
   fail "credential file leaked through recursive search"
 fi
+PASS=$((PASS + 1))
+
+log "checking dev_server hosting of workspace files"
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"write","path":"/root/chef-workspace/dev-index.html","content":"chef-dev-ok"}' >"$OUT_DIR/dev-write.json" || fail "dev_server fixture write failed"
+bash "$CTL" --serial "$SERIAL_LOG" tool dev_server '{"action":"start","name":"verify","dir":"/root/chef-workspace"}' >"$OUT_DIR/dev-start.json" || fail "dev_server start failed"
+python3 - "$OUT_DIR/dev-start.json" <<'PY' || fail "dev_server start assertion failed"
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("result") or {}
+assert d.get("ok") and r.get("ok"), d
+assert r.get("url") == f"http://localhost:{r['port']}", d
+assert r.get("host_url") == r["url"], f"host_url missing for forwarded dev port: {d}"
+assert r.get("running") is True and r.get("listening") is True, d
+print(f"[verify] dev server started on port {r['port']} url={r['url']} host_url={r['host_url']}")
+PY
+DEV_PORT="$(python3 -c 'import json,sys; print(int((json.load(open(sys.argv[1])).get("result") or {})["port"]))' "$OUT_DIR/dev-start.json")"
+bash "$CTL" --serial "$SERIAL_LOG" tool run_shell "$(python3 -c 'import json,sys; print(json.dumps({"cmd": f"wget -qO- http://127.0.0.1:{sys.argv[1]}/dev-index.html"}))' "$DEV_PORT")" >"$OUT_DIR/dev-fetch.json" || fail "fetch from dev server failed"
+grep -q "chef-dev-ok" "$OUT_DIR/dev-fetch.json" || fail "dev server did not serve the workspace file"
+bash "$CTL" --serial "$SERIAL_LOG" tool dev_server '{"action":"stop","name":"verify"}' >"$OUT_DIR/dev-stop.json" || fail "dev_server stop failed"
+bash "$CTL" --serial "$SERIAL_LOG" tool dev_server '{"action":"list"}' >"$OUT_DIR/dev-list.json" || fail "dev_server list failed"
+python3 - "$OUT_DIR/dev-list.json" <<'PY' || fail "dev_server list still shows the stopped server"
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("result") or {}
+assert d.get("ok") and r.get("ok"), d
+assert not any(s.get("name") == "verify" and s.get("running") for s in r.get("servers") or []), d
+PY
 PASS=$((PASS + 1))
 
 log "checking SQLite replay history"

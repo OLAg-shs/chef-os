@@ -1,14 +1,22 @@
 """Perception and action tools for chef-agentd."""
 
+import base64
+import json
 import os
 import re
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from . import policy
 
+_VISION_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def _run(argv, timeout=15, cwd=None, env=None, input_text=None):
     try:
@@ -40,10 +48,16 @@ TOOL_SCHEMAS = [
     {"name": "read_ui_state", "description": "Inspect active window, focused app, processes, recent dmesg, mouse location.", "args": {}},
     {"name": "run_shell", "description": "Run a root shell command and capture stdout/stderr/exit code. cwd defaults to /root/chef-workspace and must stay in /root/chef-workspace or /tmp when provided.", "args": {"cmd": "string", "timeout": "seconds?"}},
     {"name": "file_ops", "description": "Scoped file ops: list/read/write/patch/search. Use action=write to create or overwrite a file (path + content); action=read verifies it.", "args": {"action": "list|read|write|patch|search", "path": "string", "content": "string?", "old": "string?", "new": "string?", "pattern": "string?"}},
+    {"name": "dev_server", "description": "Start, stop, list or read logs of a background dev/web server. start with dir serves that workspace directory on localhost (port auto-picked when omitted) and returns url http://localhost:PORT plus host_url when the port is forwarded to the host; start with cmd runs a custom server command (pass port). Use this to host websites or apps the user asked you to build.", "args": {"action": "start|stop|list|logs", "name": "string?", "cmd": "string?", "dir": "string?", "port": "int?", "cwd": "string?"}},
     {"name": "input_mouse", "description": "Move/click the pointer with xdotool (absolute coordinates).", "args": {"x": "int", "y": "int", "action": "move|click|doubleclick|mousedown|mouseup", "button": "1|2|3"}},
     {"name": "input_keyboard", "description": "Type text or press key combos with xdotool.", "args": {"text": "string?", "keys": "string?"}},
     {"name": "service_ctl", "description": "Query/control a service (OpenRC/systemctl/init.d if present).", "args": {"unit": "string", "action": "status|start|stop|restart|reload|enable|disable"}},
     {"name": "pkg_ctl", "description": "Query/change packages through apk if present.", "args": {"action": "list|search|info|install|remove|upgrade", "package": "string?"}},
+    {"name": "system_info", "description": "Report live machine specs: OS, kernel, architecture, CPU model/cores, memory, disks, network interfaces, uptime.", "args": {}},
+    {"name": "launch_app", "description": "Open a desktop app (terminal, browser, an installed app name/id) or a URL in the browser.", "args": {"app": "string?", "url": "http://...?"}},
+    {"name": "wireless_ctl", "description": "Check or switch Wi-Fi and Bluetooth radios (rfkill/ip).", "args": {"device": "wifi|bluetooth", "action": "status|list|on|off"}},
+    {"name": "kernel_module", "description": "Inspect or manage kernel drivers/modules with modprobe/rmmod.", "args": {"action": "list|loaded|info|load|unload", "module": "string?"}},
+    {"name": "analyze_image", "description": "Analyze an image file or the screen: dimensions, colors, brightness, OCR text, and AI description when a vision endpoint is configured.", "args": {"path": "string?", "prompt": "string?"}},
 ]
 
 
@@ -56,6 +70,8 @@ class AgentTools:
         self.last_ui = None
         self._stats_lock = threading.Lock()
         self._prev_cpu = None
+        self._servers = {}
+        self._servers_lock = threading.Lock()
         os.makedirs(self.artifacts_dir, exist_ok=True)
         os.makedirs(self.workspace, exist_ok=True)
 
@@ -465,3 +481,819 @@ class AgentTools:
             mapping = {"list": [apk, "info"], "search": [apk, "search", package], "info": [apk, "info", package], "install": [apk, "add", package], "remove": [apk, "del", package], "upgrade": [apk, "upgrade"]}
             argv = mapping[action]
         return self._cmd(argv, timeout=60)
+
+    # ---------- specs, apps, radios, drivers, images ----------
+    def system_info(self, args=None):
+        uname = os.uname()
+        os_name = ""
+        try:
+            for line in open("/etc/os-release", "r", encoding="utf-8"):
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+                    break
+        except OSError:
+            pass
+        if not os_name and os.path.exists("/etc/alpine-release"):
+            try:
+                os_name = "Alpine Linux " + open("/etc/alpine-release", "r", encoding="utf-8").read().strip()
+            except OSError:
+                pass
+
+        cpu_model = ""
+        cpu_cores = 0
+        try:
+            for line in open("/proc/cpuinfo", "r", encoding="utf-8"):
+                low = line.lower()
+                if not cpu_model and low.startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                if low.startswith("processor"):
+                    cpu_cores += 1
+        except OSError:
+            pass
+
+        mem_total = mem_avail = 0
+        try:
+            for line in open("/proc/meminfo", "r", encoding="utf-8"):
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1])
+        except OSError:
+            pass
+
+        disks = []
+        try:
+            st = os.statvfs("/")
+            total = st.f_blocks * st.f_frsize
+            free = st.f_bavail * st.f_frsize
+            disks.append({
+                "mount": "/",
+                "total_mb": round(total / 1048576.0, 1),
+                "free_mb": round(free / 1048576.0, 1),
+                "used_percent": round(100.0 * (total - free) / total, 1) if total else 0.0,
+            })
+        except OSError:
+            pass
+
+        interfaces = []
+        try:
+            for name in sorted(os.listdir("/sys/class/net"))[:10]:
+                base = f"/sys/class/net/{name}"
+                info = {"name": name, "loopback": name == "lo", "wireless": os.path.isdir(f"{base}/wireless") or os.path.isdir(f"{base}/phy80211")}
+                try:
+                    info["state"] = open(f"{base}/operstate", "r", encoding="utf-8").read().strip()
+                    info["mac"] = open(f"{base}/address", "r", encoding="utf-8").read().strip()
+                except OSError:
+                    pass
+                addr = self._cmd(["ip", "addr", "show", name], timeout=5)
+                v4 = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", addr.get("stdout", ""))
+                if v4:
+                    info["ipv4"] = v4
+                interfaces.append(info)
+        except OSError:
+            pass
+
+        loadavg = []
+        try:
+            loadavg = open("/proc/loadavg", "r", encoding="utf-8").read().split()[:3]
+        except OSError:
+            pass
+        uptime = 0
+        try:
+            uptime = int(float(open("/proc/uptime", "r", encoding="utf-8").read().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+
+        return {
+            "ok": True,
+            "hostname": uname.nodename,
+            "os": os_name or uname.sysname,
+            "kernel": uname.release,
+            "arch": uname.machine,
+            "cpu_model": cpu_model or "unknown",
+            "cpu_cores": cpu_cores,
+            "memory_total_mb": round(mem_total / 1024.0, 1),
+            "memory_available_mb": round(mem_avail / 1024.0, 1),
+            "uptime_seconds": uptime,
+            "loadavg": loadavg,
+            "disks": disks,
+            "interfaces": interfaces,
+            "display": self._env().get("DISPLAY"),
+            "uid": os.geteuid(),
+        }
+
+    _BROWSER_BINS = ("dillo", "firefox", "chromium-browser", "chromium", "epiphany", "midori", "netsurf", "links")
+    _TERMINAL_ARGV = [
+        "xterm", "-title", "Chef Terminal", "-bg", "#0d0818", "-fg", "#ede9fe",
+        "-fa", "JetBrainsMono Nerd Font", "-fs", "10", "-b", "8", "-bw", "1",
+    ]
+    _DESKTOP_FIELD_CODES = {"%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
+
+    def _desktop_exec(self, name):
+        """Return the Exec line for an installed desktop entry matching an id or display name."""
+        apps_dir = "/usr/share/applications"
+        target = str(name).strip().lower()
+        if not target or not os.path.isdir(apps_dir):
+            return None
+        best = None
+        for fn in sorted(os.listdir(apps_dir)):
+            if not fn.endswith(".desktop"):
+                continue
+            try:
+                lines = open(os.path.join(apps_dir, fn), "r", encoding="utf-8", errors="replace").read().splitlines()
+            except OSError:
+                continue
+            entries = {}
+            in_main = False
+            for line in lines:
+                s = line.strip()
+                if s.startswith("["):
+                    in_main = s == "[Desktop Entry]"
+                    continue
+                if in_main and s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    entries.setdefault(k.strip(), v.strip())
+            if entries.get("NoDisplay", "").lower() == "true" or entries.get("Hidden", "").lower() == "true":
+                continue
+            exec_line = entries.get("Exec", "")
+            if not exec_line:
+                continue
+            if fn[:-8].lower() == target:
+                return exec_line
+            if best is None and target in (entries.get("Name", "").lower(), entries.get("GenericName", "").lower()):
+                best = exec_line
+        return best
+
+    def _find_browser(self):
+        for cand in self._BROWSER_BINS:
+            path = shutil.which(cand)
+            if path:
+                return path
+        return None
+
+    def launch_app(self, args):
+        args = args or {}
+        app = str(args.get("app", "") or "").strip().lower()
+        url = str(args.get("url", "") or "").strip()
+        if url and not re.match(r"^https?://[^\s]+$", url):
+            return {"ok": False, "error": "url must start with http:// or https://"}
+
+        if not app and url:
+            app = "browser"
+        if app in ("browser", "web", "internet"):
+            browser = self._find_browser()
+            if not browser:
+                return {"ok": False, "error": "no web browser installed; install one with pkg_ctl (for example dillo)"}
+            argv = [browser] + ([url] if url else [])
+        elif app in ("terminal", "xterm", "console"):
+            argv = list(self._TERMINAL_ARGV)
+        else:
+            if not re.match(r"^[A-Za-z0-9_.+ -]{1,64}$", app):
+                return {"ok": False, "error": "invalid app name"}
+            exec_line = self._desktop_exec(app)
+            if not exec_line:
+                return {"ok": False, "error": f"app not found: {app} (try terminal or browser)"}
+            argv = []
+            url_used = False
+            for tok in shlex.split(exec_line):
+                if tok in self._DESKTOP_FIELD_CODES or (tok.startswith("%") and len(tok) == 2):
+                    if tok in ("%u", "%U") and url and not url_used:
+                        argv.append(url)
+                        url_used = True
+                    continue
+                argv.append(tok)
+            if url and not url_used:
+                argv.append(url)
+            if not argv:
+                return {"ok": False, "error": f"desktop entry has no command: {app}"}
+
+        try:
+            proc = subprocess.Popen(
+                argv, env=self._env(), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            return {"ok": False, "error": f"launch failed: {exc}"}
+        except OSError as exc:
+            return {"ok": False, "error": f"launch failed: {exc}"}
+        time.sleep(0.4)
+        alive = proc.poll() is None
+        return {
+            "ok": bool(alive),
+            "app": app,
+            "argv": argv,
+            "pid": proc.pid,
+            "url": url or None,
+            "running": alive,
+            **({} if alive else {"error": f"process exited with code {proc.returncode}"}),
+        }
+
+    # ---------- dev servers ----------
+    _DEV_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+    _DEV_DEFAULT_FORWARDS = "18000,18080"
+
+    def _forwarded_dev_ports(self):
+        raw = os.environ.get("CHEF_DEV_FORWARD_PORTS", self._DEV_DEFAULT_FORWARDS)
+        ports = set()
+        for part in re.split(r"[,\s]+", raw.strip()):
+            if not part:
+                continue
+            try:
+                if "-" in part:
+                    a, b = [int(x) for x in part.split("-", 1)]
+                    if 1 <= a <= b <= 65535:
+                        ports.update(range(a, b + 1))
+                else:
+                    p = int(part)
+                    if 1 <= p <= 65535:
+                        ports.add(p)
+            except ValueError:
+                continue
+        return ports
+
+    @staticmethod
+    def _port_free(port):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+        finally:
+            sock.close()
+
+    def _pick_dev_port(self):
+        for port in sorted(self._forwarded_dev_ports()):
+            if self._port_free(port):
+                return port
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+        finally:
+            sock.close()
+
+    @staticmethod
+    def _in_write_scope(path):
+        return any(path == s or path.startswith(s + "/") for s in policy.WRITE_SCOPE)
+
+    def _dev_entry(self, entry):
+        proc = entry["proc"]
+        running = proc.poll() is None
+        port = entry["port"]
+        forwarded = port in self._forwarded_dev_ports()
+        url = f"http://localhost:{port}"
+        out = {
+            "name": entry["name"],
+            "running": running,
+            "port": port,
+            "url": url,
+            "pid": proc.pid,
+            "kind": entry["kind"],
+            "dir": entry.get("dir"),
+            "cmd": entry.get("cmd"),
+            "cwd": entry["cwd"],
+            "log": entry["log"],
+            "started_at": entry["started_at"],
+            "uptime_seconds": round(max(0.0, time.time() - entry["started_at"]), 1),
+        }
+        if forwarded:
+            out["host_url"] = url
+        if not running:
+            out["exit_code"] = proc.returncode
+        return out
+
+    def _dev_server_list(self):
+        with self._servers_lock:
+            entries = list(self._servers.values())
+        servers = []
+        for entry in entries:
+            info = self._dev_entry(entry)
+            servers.append(info)
+            if not info["running"]:
+                self._dev_reap(entry["name"])
+        return {
+            "ok": True,
+            "action": "list",
+            "servers": servers,
+            "forwarded_ports": sorted(self._forwarded_dev_ports()),
+        }
+
+    def _dev_reap(self, name):
+        with self._servers_lock:
+            entry = self._servers.pop(name, None)
+        if entry:
+            try:
+                entry["logf"].close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _dev_server_logs(self, args):
+        name = str(args.get("name", "") or "").strip()
+        with self._servers_lock:
+            if not name:
+                if len(self._servers) != 1:
+                    return {"ok": False, "error": "name is required when several or no servers exist"}
+                name = next(iter(self._servers))
+            entry = self._servers.get(name)
+        if not entry:
+            return {"ok": False, "error": f"unknown dev server: {name}"}
+        info = self._dev_entry(entry)
+        try:
+            with open(entry["log"], "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as exc:
+            return {"ok": False, "error": f"cannot read log: {exc}"}
+        lines = text.splitlines()
+        return {
+            "ok": True,
+            "action": "logs",
+            "name": name,
+            "log": entry["log"],
+            "running": info["running"],
+            "lines": len(lines),
+            "tail": "\n".join(lines[-80:])[-4000:],
+        }
+
+    def _dev_server_stop(self, args):
+        name = str(args.get("name", "") or "").strip()
+        with self._servers_lock:
+            if not name:
+                if len(self._servers) != 1:
+                    return {"ok": False, "error": "name is required when several or no servers exist"}
+                name = next(iter(self._servers))
+            entry = self._servers.get(name)
+        if not entry:
+            return {"ok": False, "error": f"unknown dev server: {name}"}
+        proc = entry["proc"]
+        was_running = proc.poll() is None
+        if was_running:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._dev_reap(name)
+        return {
+            "ok": True,
+            "action": "stop",
+            "name": name,
+            "port": entry["port"],
+            "stopped": True,
+            "was_running": was_running,
+        }
+
+    def _dev_server_start(self, args):
+        name = str(args.get("name", "") or "").strip()
+        if name and not self._DEV_NAME_RE.match(name):
+            return {"ok": False, "error": "invalid server name (use letters, digits, _ . -; max 40 chars)"}
+        cmd = str(args.get("cmd", "") or "").strip()
+        raw_cwd = args.get("cwd")
+        cwd = self.workspace
+        if raw_cwd not in (None, ""):
+            cwd = os.path.abspath(os.path.expanduser(str(raw_cwd)))
+        resolved_cwd = os.path.realpath(cwd)
+        if not self._in_write_scope(cwd) or not self._in_write_scope(resolved_cwd):
+            return {"ok": False, "error": f"cwd outside workspace or /tmp: {cwd}"}
+        if not os.path.isdir(cwd):
+            return {"ok": False, "error": f"cwd does not exist: {cwd}"}
+
+        raw_port = args.get("port")
+        if raw_port not in (None, ""):
+            try:
+                port = int(raw_port)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid port"}
+            if not self._port_free(port):
+                return {"ok": False, "error": f"port {port} is already in use"}
+        else:
+            port = self._pick_dev_port()
+
+        serve_dir = None
+        if cmd:
+            kind = "command"
+            argv = ["/bin/sh", "-c", cmd]
+        else:
+            raw_dir = args.get("dir")
+            if raw_dir not in (None, ""):
+                serve_dir = os.path.abspath(os.path.expanduser(str(raw_dir)))
+            else:
+                serve_dir = cwd
+            resolved_dir = os.path.realpath(serve_dir)
+            if not self._in_write_scope(serve_dir) or not self._in_write_scope(resolved_dir):
+                return {"ok": False, "error": f"directory outside workspace or /tmp: {serve_dir}"}
+            if not os.path.isdir(serve_dir):
+                return {"ok": False, "error": f"directory does not exist: {serve_dir}"}
+            kind = "static"
+            argv = ["python3", "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", serve_dir]
+
+        if not name:
+            base = os.path.basename(serve_dir or cwd) or "server"
+            base = re.sub(r"[^A-Za-z0-9_.-]", "-", base).strip(".-") or "server"
+            name = base[:32]
+            with self._servers_lock:
+                candidate, n = name, 2
+                while candidate in self._servers:
+                    candidate = f"{name[:36]}-{n}"
+                    n += 1
+                name = candidate
+        with self._servers_lock:
+            existing = self._servers.get(name)
+            if existing and existing["proc"].poll() is None:
+                return {"ok": False, "error": f"dev server '{name}' is already running on port {existing['port']}; stop it first"}
+            if existing:
+                self._servers.pop(name, None)
+
+        log_dir = os.path.join(self.artifacts_dir, "dev-servers")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, f"{name}.log")
+        env = self._env()
+        env["PORT"] = str(port)
+        env["HOST"] = "127.0.0.1"
+        try:
+            logf = open(log_path, "wb")
+        except OSError as exc:
+            return {"ok": False, "error": f"cannot open log: {exc}"}
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            logf.close()
+            return {"ok": False, "error": f"start failed: {exc}"}
+        except OSError as exc:
+            logf.close()
+            return {"ok": False, "error": f"start failed: {exc}"}
+
+        listening = False
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    listening = True
+                    break
+            except OSError:
+                time.sleep(0.1)
+        if proc.poll() is not None:
+            try:
+                logf.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                tail = open(log_path, "r", encoding="utf-8", errors="replace").read()[-1500:]
+            except OSError:
+                tail = ""
+            return {
+                "ok": False,
+                "error": f"server exited immediately with code {proc.returncode}",
+                "exit_code": proc.returncode,
+                "log": log_path,
+                "log_tail": tail,
+            }
+
+        entry = {
+            "name": name,
+            "port": port,
+            "proc": proc,
+            "logf": logf,
+            "log": log_path,
+            "kind": kind,
+            "dir": serve_dir,
+            "cmd": cmd or None,
+            "cwd": cwd,
+            "started_at": time.time(),
+        }
+        with self._servers_lock:
+            self._servers[name] = entry
+        info = self._dev_entry(entry)
+        info.update({"ok": True, "action": "start", "listening": listening})
+        if "host_url" not in info:
+            info["host_note"] = (
+                "port is not forwarded to the host; use QEMU_DEV_PORTS on the host "
+                "and chef.dev_ports= in the guest to forward it"
+            )
+        return info
+
+    def dev_server(self, args=None):
+        args = args or {}
+        action = str(args.get("action", "list") or "list").strip().lower()
+        if action == "list":
+            return self._dev_server_list()
+        if action == "logs":
+            return self._dev_server_logs(args)
+        if action == "stop":
+            return self._dev_server_stop(args)
+        if action == "start":
+            return self._dev_server_start(args)
+        return {"ok": False, "error": f"invalid dev_server action: {action}"}
+
+    def _rfkill_bin(self):
+        for cand in ("/usr/sbin/rfkill", "/sbin/rfkill", "/usr/bin/rfkill"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return shutil.which("rfkill")
+
+    def _wireless_interfaces(self):
+        ifaces = []
+        try:
+            for name in sorted(os.listdir("/sys/class/net")):
+                base = f"/sys/class/net/{name}"
+                if not (os.path.isdir(f"{base}/wireless") or os.path.isdir(f"{base}/phy80211")):
+                    continue
+                state = ""
+                try:
+                    state = open(f"{base}/operstate", "r", encoding="utf-8").read().strip()
+                except OSError:
+                    pass
+                ifaces.append({"name": name, "state": state})
+        except OSError:
+            pass
+        return ifaces
+
+    def _bluetooth_adapters(self):
+        try:
+            return sorted(os.listdir("/sys/class/bluetooth"))
+        except OSError:
+            return []
+
+    def wireless_ctl(self, args):
+        args = args or {}
+        device = str(args.get("device", "wifi")).strip().lower()
+        device = {"wi-fi": "wifi", "wlan": "wifi", "wireless": "wifi", "bt": "bluetooth"}.get(device, device)
+        action = str(args.get("action", "status")).strip().lower()
+        if device not in ("wifi", "bluetooth"):
+            return {"ok": False, "error": "device must be wifi or bluetooth"}
+        if action not in ("status", "list", "on", "off"):
+            return {"ok": False, "error": "action must be status, list, on or off"}
+
+        kind = "wifi" if device == "wifi" else "bluetooth"
+        rfkill = self._rfkill_bin()
+        if action in ("status", "list"):
+            out = {
+                "ok": True,
+                "device": device,
+                "action": action,
+                "rfkill_available": bool(rfkill),
+                "wifi_interfaces": self._wireless_interfaces() if device == "wifi" else [],
+                "bluetooth_adapters": self._bluetooth_adapters() if device == "bluetooth" else [],
+            }
+            if rfkill:
+                res = self._cmd([rfkill, "list", kind], timeout=10)
+                out["rfkill_output"] = res.get("stdout", "").strip()
+                out["blocked"] = bool(re.search(r"(Soft|Hard) blocked:\s*yes", out["rfkill_output"]))
+            elif device == "bluetooth":
+                btctl = shutil.which("bluetoothctl")
+                if btctl:
+                    res = self._cmd([btctl, "show"], timeout=10)
+                    out["bluetoothctl"] = res.get("stdout", "").strip()
+            return out
+
+        # on/off: radios are switched with rfkill when present.
+        if rfkill:
+            res = self._cmd([rfkill, "unblock" if action == "on" else "block", kind], timeout=15)
+            res.update({"device": device, "action": action, "method": "rfkill"})
+            return res
+        if device == "wifi":
+            ifaces = self._wireless_interfaces()
+            if not ifaces:
+                return {"ok": False, "error": "no wifi interface found and rfkill is not installed"}
+            results = []
+            ok = True
+            for iface in ifaces:
+                res = self._cmd(["ip", "link", "set", "dev", iface["name"], "up" if action == "on" else "down"], timeout=10)
+                ok = ok and res["ok"]
+                results.append({"name": iface["name"], "ok": res["ok"], "stderr": res.get("stderr", "")})
+            return {"ok": ok, "device": device, "action": action, "method": "ip link", "interfaces": results}
+        btctl = shutil.which("bluetoothctl")
+        if btctl:
+            res = self._cmd([btctl, "power", action], timeout=15)
+            res.update({"device": device, "action": action, "method": "bluetoothctl"})
+            return res
+        return {"ok": False, "error": "rfkill is not installed; install util-linux-misc to control the bluetooth radio"}
+
+    def kernel_module(self, args):
+        args = args or {}
+        action = str(args.get("action", "loaded")).strip().lower()
+        module = str(args.get("module", "") or "").strip()
+        if action not in ("list", "loaded", "info", "load", "unload"):
+            return {"ok": False, "error": f"invalid module action: {action}"}
+        if action in ("info", "load", "unload") and not re.match(r"^[A-Za-z0-9_-]{1,64}$", module):
+            return {"ok": False, "error": "valid module name is required"}
+
+        if action == "loaded":
+            mods = []
+            try:
+                for line in open("/proc/modules", "r", encoding="utf-8"):
+                    parts = line.split()
+                    if not parts:
+                        continue
+                    mods.append({
+                        "name": parts[0],
+                        "size": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0,
+                        "used_by": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0,
+                    })
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "action": "loaded", "count": len(mods), "modules": mods[:200]}
+
+        kver = os.uname().release
+        modroot = f"/lib/modules/{kver}"
+        available = []
+        if os.path.isdir(modroot):
+            for root_dir, _dirs, names in os.walk(modroot):
+                for n in names:
+                    if n.endswith((".ko", ".ko.xz", ".ko.gz", ".ko.zst")):
+                        base = n.split(".ko")[0]
+                        available.append(base)
+                if len(available) >= 1000:
+                    break
+        available = sorted(set(available))
+
+        if action == "list":
+            return {"ok": True, "action": "list", "kernel": kver, "count": len(available), "modules": available[:300]}
+        if action == "info":
+            norm = module.replace("-", "_")
+            matches = [m for m in available if m.replace("-", "_") == norm][:10]
+            out = {"ok": bool(matches), "action": "info", "module": module, "paths": [f"{modroot}/**/{m}.ko*" for m in matches]}
+            modinfo = shutil.which("modinfo") or ("/sbin/modinfo" if os.path.exists("/sbin/modinfo") else None)
+            if modinfo:
+                res = self._cmd([modinfo, module], timeout=10)
+                out["modinfo"] = res.get("stdout", "")[:4000]
+                out["ok"] = out["ok"] or res["ok"]
+            loaded = any(m["name"].replace("-", "_") == norm for m in self.kernel_module({"action": "loaded"}).get("modules", []))
+            out["loaded"] = loaded
+            if not out["ok"]:
+                out["error"] = f"module not found: {module}"
+            return out
+
+        if action == "load":
+            modprobe = shutil.which("modprobe") or ("/sbin/modprobe" if os.path.exists("/sbin/modprobe") else None)
+            if not modprobe:
+                return {"ok": False, "error": "modprobe is not available"}
+            res = self._cmd([modprobe, module], timeout=20)
+            loaded = any(m["name"].replace("-", "_") == module.replace("-", "_") for m in self.kernel_module({"action": "loaded"}).get("modules", []))
+            res.update({"action": "load", "module": module, "loaded": loaded})
+            return res
+
+        rmmod = shutil.which("rmmod") or ("/sbin/rmmod" if os.path.exists("/sbin/rmmod") else None)
+        if rmmod:
+            res = self._cmd([rmmod, module], timeout=20)
+        else:
+            modprobe = shutil.which("modprobe") or ("/sbin/modprobe" if os.path.exists("/sbin/modprobe") else None)
+            if not modprobe:
+                return {"ok": False, "error": "rmmod/modprobe is not available"}
+            res = self._cmd([modprobe, "-r", module], timeout=20)
+        still_loaded = any(m["name"].replace("-", "_") == module.replace("-", "_") for m in self.kernel_module({"action": "loaded"}).get("modules", []))
+        res.update({"action": "unload", "module": module, "still_loaded": still_loaded})
+        return res
+
+    def _vision_describe(self, path, fmt, prompt):
+        base = (os.environ.get("CHEF_VISION_BASE") or "").rstrip("/")
+        if not base:
+            return None, "not_configured"
+        model = os.environ.get("CHEF_VISION_MODEL") or "local-vision"
+        key = os.environ.get("CHEF_VISION_API_KEY", "")
+        key_file = os.environ.get("CHEF_VISION_KEY_FILE", "")
+        if not key and key_file:
+            try:
+                key = open(key_file, "r", encoding="utf-8").read(512).strip()
+            except OSError:
+                key = ""
+        mime = {"JPEG": "image/jpeg", "JPG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif",
+                "WEBP": "image/webp", "BMP": "image/bmp"}.get((fmt or "PNG").upper(), "image/png")
+        try:
+            with open(path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+        except OSError as exc:
+            return None, f"read_error: {exc}"
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 400,
+            "stream": False,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }],
+        }
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(
+            base + "/chat/completions", data=json.dumps(payload).encode("utf-8"),
+            method="POST", headers=headers,
+        )
+        try:
+            with _VISION_OPENER.open(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = ((data.get("choices") or [{}])[0].get("message") or {})
+            text = (msg.get("content") or "").strip()
+            if not text:
+                return None, "empty_vision_response"
+            return text[:4000], model
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            return None, f"vision_error: {type(exc).__name__}: {exc}"[:300]
+
+    def analyze_image(self, args=None):
+        args = args or {}
+        raw = str(args.get("path", "") or "").strip()
+        if raw.lower() in ("", "screen", "screenshot", ":screen"):
+            path = (self.last_screenshot or {}).get("path") or os.path.join(self.artifacts_dir, "screen.png")
+        else:
+            path = os.path.abspath(os.path.expanduser(raw))
+        if policy.is_credential_path(path):
+            return {"ok": False, "error": "blocked by policy: credential path access"}
+        if not os.path.isfile(path):
+            return {"ok": False, "error": f"image not found: {path}"}
+        size = os.path.getsize(path)
+        if size > 20 * 1024 * 1024:
+            return {"ok": False, "error": "image too large (>20 MiB)"}
+
+        prompt = str(args.get("prompt") or "Describe this image in clear detail. Mention any visible text.")[:500]
+        fmt, width, height = "", 0, 0
+        ident = self._cmd(["identify", "-format", "%m|%w|%h", path], timeout=15)
+        if not ident["ok"]:
+            ident = self._cmd(["magick", "identify", "-format", "%m|%w|%h", path], timeout=15)
+        if ident["ok"]:
+            parts = ident["stdout"].strip().split("|")
+            if len(parts) >= 3:
+                fmt = parts[0]
+                try:
+                    width, height = int(parts[1]), int(parts[2])
+                except ValueError:
+                    pass
+        if not fmt and not width:
+            return {"ok": False, "error": "file is not a readable image"}
+
+        brightness = contrast = None
+        stats = self._cmd(["magick", path, "-colorspace", "Gray", "-format", "%[fx:mean]|%[fx:standard_deviation]", "info:"], timeout=20)
+        if stats["ok"] and "|" in stats["stdout"]:
+            try:
+                b, c = stats["stdout"].strip().split("|", 1)
+                brightness, contrast = round(float(b), 4), round(float(c), 4)
+            except ValueError:
+                pass
+
+        colors = []
+        hist = self._cmd(["magick", path, "-resize", "120x120", "-colors", "5", "-format", "%c", "histogram:info:-"], timeout=20)
+        if hist["ok"]:
+            for line in hist["stdout"].splitlines()[:8]:
+                m = re.search(r"^\s*(\d+):.*?#([0-9A-Fa-f]{6})", line)
+                if m:
+                    colors.append({"count": int(m.group(1)), "hex": "#" + m.group(2).upper()})
+
+        ocr_text = None
+        tesseract = shutil.which("tesseract") or ("/usr/bin/tesseract" if os.path.exists("/usr/bin/tesseract") else None)
+        if tesseract:
+            ocr = self._cmd([tesseract, path, "stdout"], timeout=40)
+            if ocr["ok"] and ocr["stdout"].strip():
+                ocr_text = ocr["stdout"].strip()[:4000]
+
+        description, vision_info = self._vision_describe(path, fmt, prompt)
+        out = {
+            "ok": True,
+            "path": path,
+            "format": fmt,
+            "width": width,
+            "height": height,
+            "size": size,
+            "brightness": brightness,
+            "contrast": contrast,
+            "colors": colors,
+            "ocr_text": ocr_text,
+            "description": description,
+        }
+        if description:
+            out["vision"] = "configured"
+            out["vision_model"] = vision_info
+        elif vision_info == "not_configured":
+            out["vision"] = "not_configured"
+        else:
+            out["vision"] = "error"
+            out["vision_error"] = vision_info
+        return out

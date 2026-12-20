@@ -26,6 +26,11 @@ SYSTEM_PROMPT = (
     '{"action":"write","path":"/root/chef-workspace/<name>","content":"..."}; to verify it use '
     '{"action":"read","path":"..."} or run_shell "cat <path>". Never use action "create". '
     "Keep file_ops write/patch paths inside /root/chef-workspace or /tmp. "
+    "Open a browser or URL: launch_app {\"app\":\"browser\",\"url\":\"https://...\"}. Open an app: launch_app {\"app\":\"terminal\"} or an installed app name/id. "
+    "Check or switch Wi-Fi/Bluetooth: wireless_ctl {\"device\":\"wifi\"|\"bluetooth\",\"action\":\"status\"|\"on\"|\"off\"}. "
+    "Kernel drivers/modules: kernel_module {\"action\":\"loaded\"|\"list\"|\"info\"|\"load\"|\"unload\",\"module\":\"name\"}. "
+    "Machine specs: system_info {}. Images/screenshots: capture_screen then analyze_image {\"path\":\"...\"}. "
+    "Delete an installed app: pkg_ctl {\"action\":\"remove\",\"package\":\"name\"}. "
     "Only use capture_screen when the goal explicitly asks for a screenshot or visual inspection; "
     "do not capture the screen to verify a text file. "
     "When asked to continue building the OS, actually inspect the system, write or patch files in "
@@ -45,6 +50,11 @@ LLAMA_SYSTEM_PROMPT = (
     "'uname -sr; cat /etc/alpine-release; head -25 /proc/cpuinfo; free -m; df -h /'. "
     "Screenshot: call capture_screen with {}. Open terminal: call run_shell with cmd "
     "'xterm -bg \'#0d0818\' -fg \'#ede9fe\' -title \'Chef Terminal\' >/dev/null 2>&1 &'. "
+    "Open browser or a URL: launch_app {\"app\":\"browser\",\"url\":\"https://...\"}. Open an app: launch_app {\"app\":\"<app name>\"}. "
+    "Wi-Fi/Bluetooth: wireless_ctl {\"device\":\"wifi\"|\"bluetooth\",\"action\":\"status\"|\"on\"|\"off\"}. "
+    "Drivers/modules: kernel_module {\"action\":\"loaded\"|\"info\"|\"load\"|\"unload\",\"module\":\"<name>\"}. "
+    "Machine specs: system_info {}. Analyze an image or the screen: analyze_image {\"path\":\"<file>\"} (path screen means the last screenshot). "
+    "Remove an installed app: pkg_ctl {\"action\":\"remove\",\"package\":\"<name>\"}. "
     "List files: call file_ops action=list with path. Read or open a file: call file_ops action=read with path. "
     "Create or write a file: call file_ops action=write with path and content, then read it back to verify if asked. "
     "Relative filenames are in /root/chef-workspace (test.txt means /root/chef-workspace/test.txt). "
@@ -58,8 +68,9 @@ LLAMA_CHAT_PROMPT = (
     "Reply naturally, helpfully and concisely, usually one to four sentences or a short list. "
     "You can answer general questions, math, jokes, stories, explanations, and talk about what you can do. "
     "You can also act on this live machine through tools when asked: inspect system specs, CPU, memory, "
-    "disk, network and processes; manage files in /root/chef-workspace; capture screenshots; open a "
-    "terminal; and control the mouse and keyboard. "
+    "disk, network and processes; open apps and the web browser; switch Wi-Fi and Bluetooth on or off; "
+    "load or unload kernel drivers; analyze images and screenshots; remove installed apps; manage "
+    "files in /root/chef-workspace; capture screenshots; open a terminal; and control the mouse and keyboard. "
     "Do not claim you have executed an action unless a tool was actually run."
 )
 
@@ -280,9 +291,12 @@ _CAPABILITY_RE = re.compile(
 )
 CAPABILITY_TEXT = (
     "I'm Chef OS, your local AI assistant and root agent on Alpine Linux. I can chat and answer "
-    "general questions, report live system specs and disk usage, capture screenshots, open a terminal, "
-    "control the mouse and keyboard, and create, read, list or search files in /root/chef-workspace. "
-    "Try: what is the spec of this machine?, screenshot, open terminal, "
+    "general questions, report live machine specs, open apps and the web browser, switch Wi-Fi and "
+    "Bluetooth on or off, inspect/load/unload kernel drivers, analyze images and screenshots, "
+    "install or remove apps, open a terminal, control the mouse and keyboard, capture screenshots, "
+    "and create, read, list or search files in /root/chef-workspace. "
+    "Try: what is the spec of this machine?, open browser, wifi off, bluetooth status, "
+    "show loaded drivers, analyze screenshot, open terminal, "
     "create test.txt in /root/chef-workspace, open test.txt, or what files are in /root/chef-workspace."
 )
 
@@ -298,6 +312,157 @@ def _is_mouse_goal(goal):
 
 def _is_type_goal(goal):
     return bool(re.match(r"^\s*(?:please\s+)?type\s+", goal or "", re.I))
+
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_BROWSER_GOAL_RE = re.compile(
+    r"\b(?:open|launch|start)\b[^.;\n]{0,40}\b(?:web\s*)?browser\b"
+    r"|\bopen\s+(?:the\s+)?(?:web\s*)?(?:url|website|web\s*page|site)\b"
+    r"|\bopen\s+https?://",
+    re.I,
+)
+_APP_GOAL_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+)?(?:open|launch|start)\s+(?:the\s+)?"
+    r"([A-Za-z][A-Za-z0-9_.+ -]{0,40}?)\s*[.!]?\s*$",
+    re.I,
+)
+_WIRELESS_RE = re.compile(r"\b(wi-?fi|wireless|wlan|bluetooth|bt)\b", re.I)
+_IMAGE_GOAL_RE = re.compile(
+    r"\b(analy[sz]e|describe|inspect|examine|ocr|read text from|what(?:'s| is) in|what does)\b",
+    re.I,
+)
+_IMAGE_WORD_RE = re.compile(
+    r"\b(image|picture|photo|screenshot|screen\s*shot|png|jpe?g|gif|webp|bmp|screen)\b", re.I
+)
+_MODULE_WORD_RE = re.compile(r"\b(?:kernel\s+)?(modules?|drivers?|modprobe|rmmod)\b", re.I)
+
+
+def _installed_desktop_names():
+    names = set()
+    apps_dir = "/usr/share/applications"
+    try:
+        files = os.listdir(apps_dir)
+    except OSError:
+        return names
+    for fn in files:
+        if not fn.endswith(".desktop"):
+            continue
+        names.add(fn[:-8].lower())
+        try:
+            for line in open(os.path.join(apps_dir, fn), "r", encoding="utf-8", errors="replace"):
+                if line.startswith("Name="):
+                    names.add(line.split("=", 1)[1].strip().lower())
+                    break
+        except OSError:
+            continue
+    return names
+
+
+def _app_request(goal):
+    m = _APP_GOAL_RE.match((goal or "").strip())
+    if not m:
+        return None
+    name = " ".join(m.group(1).lower().split())
+    for suffix in (" app", " application", " program"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)].strip()
+    if name in ("terminal", "xterm", "console"):
+        return None  # the terminal planner keeps the styled xterm command
+    if name in ("browser", "web browser", "internet", "web"):
+        return {"app": "browser"}
+    if "." in name:
+        return None
+    if name in _installed_desktop_names():
+        return {"app": name}
+    return None
+
+
+def _browser_request(goal):
+    text = goal or ""
+    m = _URL_RE.search(text)
+    if m and re.search(r"\b(open|launch|start|go to|visit|browse|show)\b", text, re.I):
+        return {"url": m.group(0).rstrip(".,);")}
+    if _BROWSER_GOAL_RE.search(text):
+        return {"url": None}
+    return None
+
+
+def _wireless_request(goal):
+    text = goal or ""
+    if not _WIRELESS_RE.search(text):
+        return None
+    g = text.lower()
+    device = "bluetooth" if ("bluetooth" in g or re.search(r"\bbt\b", g)) else "wifi"
+    off = re.search(r"\b(off|disable|deactivate|block|stop|shut|kill)\b", g)
+    on = re.search(r"\b(on|enable|activate|unblock|start)\b", g)
+    if off and on:
+        action = "off" if off.start() < on.start() else "on"
+    elif off:
+        action = "off"
+    elif on:
+        action = "on"
+    else:
+        action = "status"
+    return {"device": device, "action": action}
+
+
+def _module_request(goal):
+    text = goal or ""
+    if not _MODULE_WORD_RE.search(text):
+        return None
+    g = text.lower()
+    m = re.search(r"\b(?:module|driver|mod)\s+([a-z0-9_-]{1,64})\b", g)
+    name = m.group(1) if m else None
+    if name in ("list", "info", "status", "loaded", "modules", "drivers", "details"):
+        name = None
+    action = None
+    if re.search(r"\b(unload|remove|delete|rmmod|uninstall|disable)\b", g):
+        action = "unload"
+    elif re.search(r"\b(load|install|insert|add|enable|modprobe)\b", g):
+        action = "load"
+    elif re.search(r"\b(info|details|describe)\b", g):
+        action = "info"
+    if action is None:
+        if re.search(r"\b(list|show|loaded|active|currently|what)\b", g):
+            return {"action": "loaded" if not name else "info", **({"module": name} if name else {})}
+        return None
+    if action == "info" and not name:
+        return {"action": "list"}
+    if not name:
+        return None
+    return {"action": action, "module": name}
+
+
+_IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|tiff?|ppm)\b", re.I)
+
+
+def _image_request(goal):
+    text = goal or ""
+    if not (_IMAGE_GOAL_RE.search(text) and _IMAGE_WORD_RE.search(text)):
+        return None
+    path = None
+    m = re.search(r"(/root/chef-workspace/[^\s'\"`,;)]+|/tmp/[^\s'\"`,;)]+)", text)
+    if m:
+        candidate = m.group(1).rstrip(".")
+        if _IMAGE_EXT_RE.search(candidate):
+            path = candidate
+    else:
+        bare = re.search(r"[\"']?([A-Za-z0-9_.-]+\.(?:png|jpe?g|gif|webp|bmp|tiff?|ppm))[\"']?", text, re.I)
+        if bare:
+            path = os.path.join("/root/chef-workspace", bare.group(1))
+    if path is None:
+        # Only fall back to the screen when the goal is really about the
+        # screen, not a compound goal (e.g. a build plan) that also asks to
+        # take a screenshot.
+        if not re.search(r"\b(screen|screenshot|screen\s*shot)\b", text, re.I):
+            return None
+        if _is_build_goal(text) or _heuristic_file_request(text):
+            return None
+    prompt = None
+    q = re.search(r"\b(what(?:'s| is) in|what does|describe)\b[^?]*", text, re.I)
+    if q:
+        prompt = q.group(0).strip()[:300]
+    return {"path": path, "prompt": prompt}
 
 
 _TOOL_ACTION_RE = re.compile(
@@ -325,7 +490,15 @@ _TOOL_QUERY_RE = re.compile(
 def _needs_tools(goal):
     """Decide whether a non-deterministic goal needs live machine tools instead of plain chat."""
     text = goal or ""
-    return bool(_TOOL_ACTION_RE.search(text) or _TOOL_QUERY_RE.search(text))
+    return bool(
+        _TOOL_ACTION_RE.search(text)
+        or _TOOL_QUERY_RE.search(text)
+        or _browser_request(text)
+        or _app_request(text)
+        or _wireless_request(text)
+        or _module_request(text)
+        or _image_request(text)
+    )
 
 
 def _deterministic_safety_goal(goal):
@@ -342,6 +515,11 @@ def _deterministic_safety_goal(goal):
         or _is_type_goal(goal)
         or _is_list_goal(goal)
         or _is_read_goal(goal)
+        or _browser_request(goal)
+        or _app_request(goal)
+        or _wireless_request(goal)
+        or _module_request(goal)
+        or _image_request(goal)
     )
 
 
@@ -374,6 +552,54 @@ class HeuristicBackend:
 
         if _is_capability_goal(goal):
             return {"thought": "Listing built-in Chef OS capabilities.", "final": CAPABILITY_TEXT}
+
+        image_req = _image_request(goal)
+        if image_req:
+            if not has("analyze_image"):
+                path = image_req.get("path")
+                if not path:
+                    if not has("capture_screen"):
+                        return {"thought": "Capturing the screen so it can be analyzed.",
+                                "tool": "capture_screen", "args": {}}
+                    path = ((last or {}).get("result") or {}).get("path")
+                    if not path:
+                        return {"thought": "No screenshot is available to analyze.",
+                                "final": "No screenshot was captured; cannot analyze the screen.", "failed": True}
+                args = {"path": path}
+                if image_req.get("prompt"):
+                    args["prompt"] = image_req["prompt"]
+                return {"thought": f"Analyzing the image {path}.", "tool": "analyze_image", "args": args}
+            return final_from_last("Image analysis.")
+
+        wireless = _wireless_request(goal)
+        if wireless:
+            if not has("wireless_ctl"):
+                return {"thought": f"{wireless['device'].capitalize()} {wireless['action']}.",
+                        "tool": "wireless_ctl", "args": wireless}
+            return final_from_last(f"{wireless['device'].capitalize()} {wireless['action']}.")
+
+        mod_req = _module_request(goal)
+        if mod_req:
+            if not has("kernel_module"):
+                return {"thought": f"Kernel module action: {mod_req['action']} {mod_req.get('module', '')}.".strip(),
+                        "tool": "kernel_module", "args": mod_req}
+            return final_from_last("Kernel module operation.")
+
+        browser = _browser_request(goal)
+        if browser:
+            if not has("launch_app"):
+                args = {"app": "browser"}
+                if browser.get("url"):
+                    args["url"] = browser["url"]
+                return {"thought": "Opening the web browser.", "tool": "launch_app", "args": args}
+            return final_from_last("Opened the browser.")
+
+        app_req = _app_request(goal)
+        if app_req:
+            if not has("launch_app"):
+                return {"thought": f"Launching the {app_req['app']} application.",
+                        "tool": "launch_app", "args": app_req}
+            return final_from_last(f"Launched {app_req['app']}.")
 
         wants_build = _is_build_goal(goal)
         if wants_build:
@@ -511,9 +737,10 @@ class HeuristicBackend:
             "final": (
                 "Offline planner could not perform this goal: no model backend is reachable and the "
                 "built-in planner only handles system status/disk, screenshots, terminal, mouse/keyboard, "
-                "workspace file create/read/list, and OS build/continue. Nothing was executed. Start "
-                "Ollama on the host, expose it to the guest (QEMU relay 10.0.2.100:11434 or CHEF_OLLAMA_URL), "
-                "and retry."
+                "opening apps/browser, wifi/bluetooth on-off/status, kernel module load/unload/list, "
+                "image analysis, workspace file create/read/list, and OS build/continue. Nothing was "
+                "executed. Start Ollama on the host, expose it to the guest (QEMU relay 10.0.2.100:11434 "
+                "or CHEF_OLLAMA_URL), and retry."
             ),
             "failed": True,
         }

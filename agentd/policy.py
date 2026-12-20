@@ -28,7 +28,8 @@ CREDENTIAL_PATH = re.compile(r"(/etc/(shadow|gshadow)-?$|/\.ssh(/|$)|(^|/)id_(rs
 WRITE_SCOPE = ("/root/chef-workspace", "/tmp")
 DEFAULT_WORKSPACE = "/root/chef-workspace"
 
-# Shell builtins/utilities that only read state. Anything else requires approval.
+# Shell builtins/utilities that are safe for routine inspection and workspace coding.
+# Anything else requires approval.
 SAFE_COMMANDS = {
     "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq",
     "cut", "tr", "stat", "file", "pwd", "whoami", "id", "uname", "uptime", "date",
@@ -36,6 +37,12 @@ SAFE_COMMANDS = {
     "ifconfig", "route", "ss", "netstat", "hostname", "which", "echo",
     "printf", "true", "false", "sleep", "xdotool", "xwininfo", "xprop", "xdpyinfo",
     "xterm",
+    # Coding and web development tools. Credential and destructive-root patterns
+    # are still blocked below; other writes outside the workspace need approval.
+    "mkdir", "touch", "cp", "mv", "ln", "chmod", "tee", "sed", "awk",
+    "python", "python3", "pip", "pip3", "node", "npm", "npx",
+    "gcc", "g++", "cc", "make", "cmake", "go", "cargo", "rustc",
+    "git", "curl", "wget", "tar", "unzip", "zip", "jq", "sqlite3",
 }
 
 SHELL_SEPARATORS = {";", "&&", "||", "|", "&"}
@@ -171,6 +178,18 @@ def _shell_policy(cmd, cwd=None):
     if not segments:
         return {"level": CONFIRM, "reason": "empty or opaque shell command"}
 
+    def in_write_scope(target):
+        candidate = os.path.expanduser(target)
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(base, candidate)
+        candidate = os.path.abspath(candidate)
+        resolved = os.path.realpath(candidate)
+        roots = (candidate, resolved)
+        for r in roots:
+            if not any(r == s or r.startswith(s + "/") for s in WRITE_SCOPE):
+                return False
+        return True
+
     for words, redirects in segments:
         for op, target in redirects:
             if op in INPUT_REDIRECTS:
@@ -178,6 +197,8 @@ def _shell_policy(cmd, cwd=None):
             if op in OUTPUT_REDIRECTS and target == "/dev/null":
                 continue
             if op in FD_REDIRECTS and (target.isdigit() or target == "/dev/null"):
+                continue
+            if op in OUTPUT_REDIRECTS and target and in_write_scope(target):
                 continue
             return {"level": CONFIRM, "reason": "shell output redirection to a file"}
 
@@ -191,8 +212,8 @@ def _shell_policy(cmd, cwd=None):
             continue
         argv = words[idx:]
         cmd_name = os.path.basename(argv[0])
-        if cmd_name in ("sudo", "su", "doas", "sh", "ash", "bash", "dash", "zsh", "python", "python3",
-                        "perl", "ruby", "node", "eval", "exec", "source", "."):
+        if cmd_name in ("sudo", "su", "doas", "sh", "ash", "bash", "dash", "zsh",
+                        "perl", "ruby", "eval", "exec", "source", "."):
             return {"level": CONFIRM, "reason": f"shell command interpreter/privilege wrapper: {cmd_name}"}
         if not _safe_command(cmd_name, argv[1:]):
             return {"level": CONFIRM, "reason": f"command may change system state: {cmd_name}"}
@@ -249,6 +270,46 @@ def classify(tool, args):
                 return {"level": CONFIRM, "reason": f"write outside workspace: {path}"}
         return {"level": SAFE, "reason": "workspace file operation"}
 
+    if tool == "dev_server":
+        action = str(args.get("action", "list")).strip().lower()
+        if action in ("list", "logs"):
+            return {"level": SAFE, "reason": "read-only dev server query"}
+        if action == "stop":
+            name = str(args.get("name", "") or "")
+            if name and not re.match(r"^[A-Za-z0-9_.-]{1,40}$", name):
+                return {"level": BLOCKED, "reason": "invalid server name"}
+            return {"level": SAFE, "reason": "stop a managed dev server"}
+        if action != "start":
+            return {"level": BLOCKED, "reason": f"invalid dev_server action: {action}"}
+        name = str(args.get("name", "") or "")
+        if name and not re.match(r"^[A-Za-z0-9_.-]{1,40}$", name):
+            return {"level": BLOCKED, "reason": "invalid server name"}
+        raw_cwd = args.get("cwd")
+        cwd = DEFAULT_WORKSPACE
+        if raw_cwd not in (None, ""):
+            cwd = os.path.abspath(os.path.expanduser(str(raw_cwd)))
+            resolved_cwd = os.path.realpath(cwd)
+            if not any(cwd == s or cwd.startswith(s + "/") for s in WRITE_SCOPE) or not any(
+                resolved_cwd == s or resolved_cwd.startswith(s + "/") for s in WRITE_SCOPE
+            ):
+                return {"level": CONFIRM, "reason": f"dev server cwd outside workspace: {cwd}"}
+        if args.get("port") not in (None, ""):
+            try:
+                port = int(args.get("port"))
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except (TypeError, ValueError):
+                return {"level": BLOCKED, "reason": "invalid port"}
+        raw_dir = args.get("dir")
+        if raw_dir not in (None, ""):
+            d = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_dir))))
+            if not any(d == s or d.startswith(s + "/") for s in WRITE_SCOPE):
+                return {"level": CONFIRM, "reason": f"dev server directory outside workspace: {d}"}
+        cmd = str(args.get("cmd", "") or "").strip()
+        if cmd:
+            return _shell_policy(cmd, cwd)
+        return {"level": SAFE, "reason": "serve a workspace directory on localhost"}
+
     if tool == "service_ctl":
         action = str(args.get("action", "status"))
         unit = str(args.get("unit", ""))
@@ -270,5 +331,46 @@ def classify(tool, args):
                 return {"level": BLOCKED, "reason": "invalid package name"}
             return {"level": CONFIRM, "reason": f"package action may change system state: {action}"}
         return {"level": BLOCKED, "reason": f"invalid package action: {action}"}
+
+    if tool == "system_info":
+        return {"level": SAFE, "reason": "read-only machine inspection"}
+
+    if tool == "launch_app":
+        app = str(args.get("app", "") or "").strip()
+        url = str(args.get("url", "") or "").strip()
+        if url and not re.match(r"^https?://[^\s]+$", url):
+            return {"level": BLOCKED, "reason": "invalid URL (only http/https allowed)"}
+        if app and not re.match(r"^[A-Za-z0-9_.+ -]{1,64}$", app):
+            return {"level": BLOCKED, "reason": "invalid application name"}
+        return {"level": SAFE, "reason": "open desktop application or URL"}
+
+    if tool == "wireless_ctl":
+        device = str(args.get("device", "wifi")).strip().lower()
+        device = {"wi-fi": "wifi", "wlan": "wifi", "wireless": "wifi", "bt": "bluetooth"}.get(device, device)
+        action = str(args.get("action", "status")).strip().lower()
+        if device not in ("wifi", "bluetooth"):
+            return {"level": BLOCKED, "reason": "invalid wireless device"}
+        if action in ("status", "list"):
+            return {"level": SAFE, "reason": "read-only radio status"}
+        if action in ("on", "off"):
+            return {"level": CONFIRM, "reason": f"radio state change: {device} {action}"}
+        return {"level": BLOCKED, "reason": f"invalid wireless action: {action}"}
+
+    if tool == "kernel_module":
+        action = str(args.get("action", "loaded")).strip().lower()
+        module = str(args.get("module", "") or "").strip()
+        if action not in ("list", "loaded", "info", "load", "unload"):
+            return {"level": BLOCKED, "reason": f"invalid module action: {action}"}
+        if action in ("info", "load", "unload") and not re.match(r"^[A-Za-z0-9_-]{1,64}$", module):
+            return {"level": BLOCKED, "reason": "invalid module name"}
+        if action in ("list", "loaded", "info"):
+            return {"level": SAFE, "reason": "read-only kernel module query"}
+        return {"level": CONFIRM, "reason": f"kernel module {action} may change hardware state: {module}"}
+
+    if tool == "analyze_image":
+        raw = str(args.get("path", "") or "").strip()
+        if raw and raw.lower() not in ("screen", "screenshot", ":screen") and is_credential_path(raw):
+            return {"level": BLOCKED, "reason": "credential path access"}
+        return {"level": SAFE, "reason": "read-only image analysis"}
 
     return {"level": BLOCKED, "reason": f"unknown tool: {tool}"}

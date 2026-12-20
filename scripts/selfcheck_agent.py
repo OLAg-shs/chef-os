@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -91,6 +92,17 @@ def check_policy():
         ("file_ops", {"action": "view", "path": "/etc/shadow"}, "blocked"),
         ("file_ops", {"action": "read", "path": "/run/chef/agent.token"}, "blocked"),
         ("file_ops", {"action": "write", "path": "/etc/passwd", "content": "x"}, "confirm"),
+        ("dev_server", {"action": "list"}, "safe"),
+        ("dev_server", {"action": "logs", "name": "web"}, "safe"),
+        ("dev_server", {"action": "stop", "name": "web"}, "safe"),
+        ("dev_server", {"action": "start", "dir": "/root/chef-workspace/site"}, "safe"),
+        ("dev_server", {"action": "start", "dir": "/etc"}, "confirm"),
+        ("dev_server", {"action": "start", "cwd": "/etc"}, "confirm"),
+        ("dev_server", {"action": "start", "name": "bad name!"}, "blocked"),
+        ("dev_server", {"action": "start", "port": 99999}, "blocked"),
+        ("dev_server", {"action": "frobnicate"}, "blocked"),
+        ("dev_server", {"action": "start", "cmd": "rm -rf /"}, "blocked"),
+        ("dev_server", {"action": "start", "cmd": "python3 -m http.server $PORT"}, "confirm"),
     ]
     for tool, args, want in cases:
         got = policy.classify(tool, args)["level"]
@@ -404,6 +416,66 @@ def check_llama_backend():
     assert backend.describe().get("mode") == "local"
 
 
+def check_dev_server():
+    import socket
+    import urllib.request
+
+    root = tempfile.mkdtemp(prefix="chef-selfcheck-dev-")
+    ws = os.path.join(root, "ws")
+    os.makedirs(ws, exist_ok=True)
+    with open(os.path.join(ws, "index.html"), "w", encoding="utf-8") as fh:
+        fh.write("chef-dev-ok")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    fwd_port = sock.getsockname()[1]
+    sock.close()
+    old_env = os.environ.get("CHEF_DEV_FORWARD_PORTS")
+    os.environ["CHEF_DEV_FORWARD_PORTS"] = str(fwd_port)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    tools = AgentTools(artifacts_dir=os.path.join(root, "art"), workspace=ws)
+    try:
+        res = tools.dev_server({"action": "start", "name": "site", "dir": ws})
+        assert res.get("ok"), res
+        assert res["port"] == fwd_port, res
+        assert res["url"] == f"http://localhost:{fwd_port}", res
+        assert res["host_url"] == res["url"], res
+        assert res["listening"] is True, res
+        body = opener.open(res["url"] + "/index.html", timeout=5).read().decode("utf-8")
+        assert body == "chef-dev-ok", body
+
+        listed = tools.dev_server({"action": "list"})
+        assert listed.get("ok") and any(s["name"] == "site" and s["running"] for s in listed["servers"]), listed
+        dup = tools.dev_server({"action": "start", "name": "site", "dir": ws})
+        assert not dup.get("ok") and "already running" in dup.get("error", ""), dup
+        logs = tools.dev_server({"action": "logs", "name": "site"})
+        assert logs.get("ok") and logs["running"] is True, logs
+
+        stopped = tools.dev_server({"action": "stop", "name": "site"})
+        assert stopped.get("ok") and stopped.get("stopped") is True, stopped
+        listed = tools.dev_server({"action": "list"})
+        assert listed.get("servers") == [], listed
+
+        bad = tools.dev_server({"action": "start", "name": "outside", "dir": "/etc"})
+        assert not bad.get("ok") and "outside workspace" in bad.get("error", ""), bad
+
+        os.environ["CHEF_DEV_FORWARD_PORTS"] = "1"
+        custom = tools.dev_server({"action": "start", "name": "custom", "cmd": "python3 -m http.server $PORT --bind 127.0.0.1", "cwd": ws})
+        assert custom.get("ok"), custom
+        assert "host_url" not in custom, custom
+        body = opener.open(custom["url"] + "/index.html", timeout=5).read().decode("utf-8")
+        assert body == "chef-dev-ok", body
+        assert tools.dev_server({"action": "stop", "name": "custom"}).get("ok")
+    finally:
+        for name in list(tools._servers):
+            tools.dev_server({"action": "stop", "name": name})
+        if old_env is None:
+            os.environ.pop("CHEF_DEV_FORWARD_PORTS", None)
+        else:
+            os.environ["CHEF_DEV_FORWARD_PORTS"] = old_env
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def check_honest_offline_planner():
     eng, _ = heuristic_engine()
     task = eng.start_goal("Delete the moon")
@@ -434,5 +506,6 @@ if __name__ == "__main__":
     check_file_write_and_verify()
     check_backend_selection()
     check_llama_backend()
+    check_dev_server()
     check_honest_offline_planner()
     print("[selfcheck] agent policy/approval/autopilot/continue/max_steps/completion/file/backend/fallback checks passed")

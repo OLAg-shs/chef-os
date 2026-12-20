@@ -1,74 +1,74 @@
-# Chef OS — purple glass openbox theme
+# Chef OS — charcoal / cream / pink openbox theme
 border.width: 1
 padding.width: 4
 padding.height: 3
 window.handle.width: 2
 window.client.padding.width: 0
-window.*.border.color: #6d28d9
+window.*.border.color: #c2678c
 
 window.active.title.bg: solid flat
-window.active.title.bg.color: #1b1033
-window.active.title.separator.color: #6d28d9
+window.active.title.bg.color: #1f1f23
+window.active.title.separator.color: #c2678c
 window.active.label.bg: parentrelative
-window.active.label.text.color: #f5f3ff
+window.active.label.text.color: #efe6cf
 window.active.label.text.font: shadow=n
 window.active.button.*.bg: flat solid border
-window.active.button.*.bg.color: #1b1033
-window.active.button.*.bg.border.color: #3b1f63
-window.active.button.*.image.color: #e9d5ff
-window.active.button.hover.bg.color: #3b1f63
-window.active.button.hover.bg.border.color: #c084fc
-window.active.button.hover.image.color: #ffffff
-window.active.button.pressed.bg.color: #6d28d9
-window.active.button.pressed.image.color: #ffffff
+window.active.button.*.bg.color: #1f1f23
+window.active.button.*.bg.border.color: #4a4a52
+window.active.button.*.image.color: #d5c9ad
+window.active.button.hover.bg.color: #33333a
+window.active.button.hover.bg.border.color: #c2678c
+window.active.button.hover.image.color: #f7f0de
+window.active.button.pressed.bg.color: #c2678c
+window.active.button.pressed.image.color: #f7f0de
 
 window.inactive.title.bg: solid flat
-window.inactive.title.bg.color: #120a22
-window.inactive.title.separator.color: #26133f
+window.inactive.title.bg.color: #19191c
+window.inactive.title.separator.color: #2c2c31
 window.inactive.label.bg: parentrelative
-window.inactive.label.text.color: #a78bfa
+window.inactive.label.text.color: #9a9386
 window.inactive.label.text.font: shadow=n
 window.inactive.button.*.bg: flat solid border
-window.inactive.button.*.bg.color: #120a22
-window.inactive.button.*.bg.border.color: #26133f
-window.inactive.button.*.image.color: #7c5da8
+window.inactive.button.*.bg.color: #19191c
+window.inactive.button.*.bg.border.color: #2c2c31
+window.inactive.button.*.image.color: #6f6a62
 
 window.*.handle.bg: solid flat
-window.*.handle.bg.color: #120a22
+window.*.handle.bg.color: #19191c
 window.*.grip.bg: solid flat
-window.*.grip.bg.color: #120a22
+window.*.grip.bg.color: #19191c
 
-menu.border.color: #c084fc
+menu.border.color: #c2678c
 menu.border.width: 1
 menu.title.bg: solid flat
-menu.title.bg.color: #24113f
-menu.title.text.color: #f5f3ff
+menu.title.bg.color: #26262b
+menu.title.text.color: #efe6cf
 menu.items.bg: solid flat
-menu.items.bg.color: #120a22
-menu.items.text.color: #ede9fe
-menu.items.disabled.text.color: #6b5b8e
+menu.items.bg.color: #1b1b1f
+menu.items.text.color: #efe6cf
+menu.items.disabled.text.color: #6f6a62
 menu.items.active.bg: solid flat
-menu.items.active.bg.color: #6d28d9
-menu.items.active.text.color: #ffffff
+menu.items.active.bg.color: #c2678c
+menu.items.active.text.color: #f7f0de
 menu.separator.width: 1
 menu.separator.padding.width: 0
 menu.separator.padding.height: 4
-menu.separator.color: #3b1f63
+menu.separator.color: #3a3a41
 
 osd.bg: solid flat
-osd.bg.color: #120a22
+osd.bg.color: #1b1b1f
 osd.border.width: 1
-osd.border.color: #c084fc
+osd.border.color: #c2678c
 osd.active.label.bg: parentrelative
-osd.active.label.text.color: #f5f3ff
-osd.inactive.label.text.color: #a78bfa
+osd.active.label.text.color: #efe6cf
+osd.inactive.label.text.color: #9a9386
 osd.hilight.bg: solid flat
-osd.hilight.bg.color: #3b1f63
+osd.hilight.bg.color: #3a3a41
 osd.unhilight.bg: solid flat
-osd.unhilight.bg.color: #120a22
+osd.unhilight.bg.color: #1b1b1f
 
-window.active.button.*.image.color: #e9d5ff
-window.active.button.hover.image.color: #f0abfc
-window.inactive.button.*.image.color: #7c5da8
-window.active.handle.bg.color: #1b1033
-window.inactive.handle.bg.color: #120a22
+window.active.button.*.image.color: #d5c9ad
+window.active.button.hover.image.color: #f7f0de
+window.inactive.button.*.image.color: #6f6a62
+window.active.handle.bg.color: #1f1f23
+window.inactive.handle.bg.color: #19191c

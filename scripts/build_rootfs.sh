@@ -22,13 +22,14 @@ PACKAGES=(
   xinit openbox xterm xdotool xrandr xsetroot tint2 scrot feh
   font-dejavu font-misc-misc xkeyboard-config imagemagick
   picom rofi font-jetbrains-mono-nerd papirus-icon-theme fastfetch jq xclip
+  util-linux-misc dillo
 )
 
 # Embedded local inference (Alpine edge llama.cpp + its edge OpenSSL runtime).
 # Pinned versions keep the live image reproducible; the base stays on v3.21.
 EDGE_PACKAGES=(
   libssl3=3.5.10-r0 libcrypto3=3.5.10-r0
-  llama-server=1.1.1-r0 llama-cli=1.1.1-r0
+  llama-server=1.2.0-r0 llama-cli=1.2.0-r0
 )
 
 # Kernel modules needed by QEMU and VirtualBox (plus their dependencies),
