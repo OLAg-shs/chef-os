@@ -9,6 +9,7 @@ import time
 import uuid
 
 from . import policy
+from .backends import _heuristic_file_request
 from .tools import TOOL_SCHEMAS
 
 DEFAULT_MAX_STEPS = 24
@@ -22,6 +23,8 @@ CREATE_FILE_RE = re.compile(
     r"\b(create|write|save|make|touch)\b[^.;\n]{0,100}?(/root/chef-workspace/[^\s'\"`,;]+|/tmp/[^\s'\"`,;]+)",
     re.I,
 )
+VERIFY_WORDS = re.compile(r"\b(verify|read it back|read back|check it|confirm)\b", re.I)
+READ_COMMAND_RE = re.compile(r"\b(cat|head|tail|wc|grep|stat)\b")
 
 
 def _config_int(name, default, low=1, high=100):
@@ -36,11 +39,27 @@ MAX_STEPS = _config_int("CHEF_MAX_STEPS", DEFAULT_MAX_STEPS)
 
 def _create_file_paths(goal):
     paths = []
+    request = _heuristic_file_request(goal or "")
+    if request and request[0] not in paths:
+        paths.append(request[0])
     for match in CREATE_FILE_RE.finditer(goal or ""):
         path = match.group(2).rstrip(".)]")
         if path not in paths:
             paths.append(path)
     return paths
+
+
+def _file_verified(task, path):
+    for step in task.get("steps") or []:
+        result = step.get("result") or {}
+        if not result.get("ok"):
+            continue
+        args = step.get("args") or {}
+        if step.get("tool") == "file_ops" and str(args.get("action", "")).lower() == "read" and args.get("path") == path:
+            return True
+        if step.get("tool") == "run_shell" and path in str(args.get("cmd", "")) and READ_COMMAND_RE.search(str(args.get("cmd", ""))):
+            return True
+    return False
 
 
 class AgentEngine:
@@ -351,9 +370,14 @@ class AgentEngine:
             return f"No action succeeded; nothing was completed. Last error: {str(detail)[:300]}"
         if not steps and ACTION_WORDS.search(task.get("goal", "")):
             return "The model returned a final answer without running any tools; nothing was executed."
-        for path in _create_file_paths(task.get("goal", "")):
+        paths = _create_file_paths(task.get("goal", ""))
+        for path in paths:
             if not os.path.exists(path):
                 return f"Claimed completion but the requested file does not exist: {path}"
+        if VERIFY_WORDS.search(task.get("goal", "")):
+            for path in paths:
+                if not _file_verified(task, path):
+                    return f"Claimed completion but {path} was not read back to verify it"
         return None
 
     def _repeated_action(self, task):

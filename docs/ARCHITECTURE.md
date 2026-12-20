@@ -15,18 +15,19 @@ Chef OS is a reproducible x86_64 live Linux image with an agent runtime and desk
 ### Rootfs (`scripts/build_rootfs.sh`)
 
 - Downloads fixed bootstrap artifacts (`alpine-minirootfs-3.21.9-x86_64.tar.gz`, `apk-tools-static-2.14.14-r0.apk`) into `build/cache/` if missing, verifies pinned SHA-256 checksums, and installs packages with APK repository/package signature verification enabled (the Alpine signing keys from the minirootfs are used; no `--allow-untrusted`).
-- Installs a fixed package set with user-space `apk.static --root build/rootfs --no-scripts` from Alpine `v3.21` main/community: `python3`, `python3-tkinter`, `eudev`, `linux-lts`, `xorg-server`, `xf86-input-libinput`, `xf86-video-vmware`, `xinit`, `openbox`, `xterm`, `xdotool`, `xrandr`, `xsetroot`, `tint2`, `scrot`, `feh`, `font-dejavu`, `font-misc-misc`, `xkeyboard-config`, `imagemagick`.
-- Decompresses kernel modules (`.ko.gz` -> `.ko`), runs `depmod`, then prunes the module tree to the dependency closure of `FEATURE_MODULES` (QEMU/VirtualBox display, USB/PS2 input, virtio/e1000 NIC + `af_packet`, ISO loop/SquashFS/overlay storage). 53 modules remain (~14 MB instead of ~440 MB).
-- Copies `vmlinuz-lts` and kernel config to `build/kernel/`, removes `/boot` and caches from the rootfs, and caches the result. Set `FORCE_ROOTFS=1` to rebuild from scratch. A fresh build takes ~6 minutes on this server; cached builds are instant.
+- Installs a fixed package set with user-space `apk.static --root build/rootfs --no-scripts` from Alpine `v3.21` main/community: `python3`, `python3-tkinter`, `eudev`, `linux-lts`, `xorg-server`, `xf86-input-libinput`, `xf86-video-vmware`, `xinit`, `openbox`, `xterm`, `xdotool`, `xrandr`, `xsetroot`, `tint2`, `scrot`, `feh`, `font-dejavu`, `font-misc-misc`, `xkeyboard-config`, `imagemagick`, plus pinned edge `llama-server=1.1.1-r0`, `llama-cli=1.1.1-r0`, `libssl3=3.5.10-r0`, `libcrypto3=3.5.10-r0` (edge repos used with `--no-cache`).
+- Decompresses kernel modules (`.ko.gz` -> `.ko`), runs `depmod`, then prunes the module tree to the dependency closure of `FEATURE_MODULES` (QEMU/VirtualBox display, USB/PS2 input, virtio/e1000 NIC + `af_packet`, ISO loop/SquashFS/overlay storage, plus `ext4`/`vfat`/`fat`/`exfat`/`ntfs3`/NLS and `usb-storage`/`uas` for model disks and USB media). ~68 modules remain (~14 MB instead of ~440 MB).
+- Copies `vmlinuz-lts` and kernel config to `build/kernel/`, removes `/boot` and caches from the rootfs, and caches the result. Set `FORCE_ROOTFS=1` to rebuild from scratch.
 
 ### ISO (`scripts/build_iso.sh`)
 
-1. Copies `image/overlay/` (init scripts, session launcher, Openbox dark theme/rc/menu, tint2 config, `.Xresources`, UI/daemon wrappers) into the rootfs and generates `/usr/share/backgrounds/chef-os.png` via `scripts/make_wallpaper.py`.
+1. Copies `image/overlay/` (init scripts, session launcher, `chef-modeld` supervisor, Openbox dark theme/rc/menu, tint2 config, `.Xresources`, UI/daemon wrappers) into the rootfs, chmods the executable scripts, and generates `/usr/share/backgrounds/chef-os.png` via `scripts/make_wallpaper.py`.
 2. Installs `agentd/*.py` to `/usr/local/lib/chef-agent/agentd/` and `ui/*.py` to `/usr/local/lib/chef-os/`.
-3. Builds `build/rootfs.sfs` with `mksquashfs -comp zstd -Xcompression-level 3 -all-root -no-xattrs -repro-time 0`.
-4. Builds `build/initramfs-lts`: BusyBox, musl loader/libc, `/init`, and the pruned module tree, packed with sorted `cpio --format=newc` and `gzip -9 -n` for reproducible ordering.
-5. Assembles `build/iso_root` with kernel, initramfs, `chef/rootfs.sfs`, `boot/limine.conf`, Limine BIOS/UEFI images, and an EFI FAT image containing `EFI/BOOT/BOOTX64.EFI`.
-6. Writes a hybrid ISO with `xorriso -as mkisofs`: El Torito BIOS (`limine-bios-cd.bin` + `limine-bios.sys`) + UEFI boot image (`limine-uefi-cd.bin` from the FAT image) + protective MBR.
+3. With `CHEF_BAKE_MODEL=1` (default), downloads/verifies pinned `qwen2.5-0.5b-instruct-q4_k_m.gguf` (`build/cache/models/`, SHA-256 checked) and bakes it into `/usr/local/share/chef-models/`; `CHEF_BAKE_MODEL=0` builds a lite ISO without a model (use `CHEF_MODEL_PATH` or attach a model disk).
+4. Builds `build/rootfs.sfs` with `mksquashfs -comp zstd -Xcompression-level 3 -all-root -no-xattrs -repro-time 0`.
+5. Builds `build/initramfs-lts`: BusyBox, musl loader/libc, `/init`, and the pruned module tree, packed with sorted `cpio --format=newc` and `gzip -9 -n` for reproducible ordering.
+6. Assembles `build/iso_root` with kernel, initramfs, `chef/rootfs.sfs`, `boot/limine.conf`, Limine BIOS/UEFI images, and an EFI FAT image containing `EFI/BOOT/BOOTX64.EFI`. Limine is found via `LIMINE_DIR` (dir containing the files) or `CHEF_TOOLS` (`$CHEF_TOOLS/limine/share/limine`, `$CHEF_TOOLS/limine`, `$CHEF_TOOLS/share/limine`).
+7. Writes a hybrid ISO with `xorriso -as mkisofs`: El Torito BIOS (`limine-bios-cd.bin` + `limine-bios.sys`) + UEFI boot image (`limine-uefi-cd.bin` from the FAT image) + protective MBR.
 
 Limine (`image/limine.conf`) defaults to the single entry with `protocol: linux`, kernel `boot():/boot/vmlinuz-lts`, module `boot():/boot/initramfs-lts`, and cmdline:
 
@@ -57,21 +58,29 @@ Limine (BIOS or UEFI)
        hostname chef-os, tmpfs /tmp, devpts, udevd + udevadm trigger
        explicit modprobe: DRM drivers (bochs, vmwgfx, vboxvideo, virtio-gpu,
        simpledrm), evdev/psmouse/usbhid/hid-generic/hid-multitouch,
-       e1000/e1000e/virtio-net/af_packet
+       e1000/e1000e/virtio-net/af_packet, plus storage/filesystem modules
+       (virtio_blk, sd_mod, usb-storage, uas, ext4, vfat, fat, exfat, ntfs3,
+       nls_cp437/nls_utf8/nls_iso8859_1)
        ifconfig lo up; find first non-lo iface; start udhcpc with
        /usr/local/bin/udhcpc.script
        echo CHEF_OS_BOOT_READY userspace=alpine linux=<ver>
   -> chef-session:
+       start chef-modeld early (supervises embedded llama-server; discovers GGUF)
        Xorg :0 -ac -nolisten tcp vt1 (modesetting + libinput, logs in /run/chef/)
        wait for /tmp/.X11-unix/X0; xsetroot #0a0e17
        feh --bg-fill /usr/share/backgrounds/chef-os.png; xrdb -merge /root/.Xresources
        openbox with /root/.config/openbox/rc.xml + menu.xml + ChefDark theme
-       probe http://10.0.2.100:11434/api/tags (QEMU host Ollama relay) and set CHEF_OLLAMA_URL
+       wait for model.state ready|no-model|error (CHEF_MODEL_WAIT, default 180s);
+       on ready export CHEF_LLAMA_URL/URL/MODEL/KEY_FILE from /run/chef/llama.*
+       only if explicitly configured, use CHEF_OLLAMA_URL or cmdline
+       chef.ollama_url=..., or opt-in chef.detect_host_ollama=1 probe of 10.0.2.100:11434
        chef-agentd (UDS + HTTP + token file + serial announce)
        tint2 -c /root/.config/tint2/chef-tint2rc (floating dark panel)
        chef-ui (Tkinter Command Center dashboard)
        echo CHEF_OS: SESSION_READY display=:0 ...
 ```
+
+`chef-modeld` selects a GGUF from `CHEF_MODEL_PATH` > attached `/dev/vd*`/`/dev/sd*` disks mounted read-only (`nosuid,nodev,noexec`) > `/usr/local/share/chef-models` then `/opt/models`, generates/reuses a 0600 API key in `/run/chef/llama.key`, starts `llama-server` from cwd `/usr/lib` bound to `127.0.0.1:11435` with `--no-webui --api-key-file`, polls `/health`, publishes `/run/chef/model.status.json`, `model.state`, `llama.url`, `llama.model`, restarts with backoff on crash, and unmounts model disks on shutdown.
 
 All writes go to the tmpfs overlay upperdir; the SquashFS root stays read-only and nothing persists after reboot. `/run` (agent DB, artifacts, logs, token, UDS) is tmpfs.
 
@@ -82,7 +91,7 @@ All writes go to the tmpfs overlay upperdir; the SquashFS root stays read-only a
 - **Panel**: floating `tint2` panel using `/root/.config/tint2/chef-tint2rc` (rounded dark backgrounds, task list, right-aligned clock).
 - **Terminal**: `xterm` with dark foreground/background, Tokyo-night colors and DejaVu Sans Mono.
 - **Chef OS Command Center** (`ui/chef_ui.py`):
-  - top bar: Chef OS brand mark, live kernel/arch and root-uid chips, `AGENT ONLINE/OFFLINE` indicator, clock;
+  - top bar: Chef OS brand mark, model chip (`MODEL READY` / `EXTERNAL RELAY` / `OFFLINE RULES` from backend health), live kernel/arch and root-uid chips, `AGENT ONLINE/OFFLINE` indicator, clock;
   - sidebar: desktop actions (Open Terminal, Capture Screen), quick goals (System status, Build / continue OS, Take screenshot, Open a terminal), **Autopilot** on/off toggle (`POST /autopilot`), root/session summary;
   - AGENT TASK: last goal, status pill (`running`, `awaiting_approval`, `completed`, `failed`, `blocked`, `stopped`), step timeline with per-step tool, arguments, pass/fail marks, first stdout line and result summary;
   - ACTIVITY: timestamped log of goals, continue calls, approvals, autopilot changes and results;
@@ -101,7 +110,7 @@ Modules in `agentd/`:
 | --- | --- |
 | `policy.py` | `classify(tool, args) -> {level: safe|confirm|blocked, reason}` |
 | `tools.py` | tool schemas + implementations (`AgentTools`), screen capture metadata, system stats |
-| `backends.py` | `OllamaBackend` (local), `OpenAIBackend` (optional), `HeuristicBackend` (offline deterministic), retry + fallback |
+| `backends.py` | `LlamaServerBackend` (embedded local `llama-server`), `OllamaBackend` (optional external), `OpenAIBackend` (optional), `HeuristicBackend` (offline deterministic), retry + fallback |
 | `agent.py` | `AgentEngine`: ReAct loop, step limit, policy gates, approval resume, SQLite persistence, events |
 | `server.py` | `AgentService.dispatch`, bearer-auth HTTP server, 0600 Unix socket server, signal handling |
 | `__main__.py` | CLI entry: `--socket --artifacts --workspace --db --http-bind --token-file --announce --backend` |
@@ -110,10 +119,13 @@ Defaults (overridable by flags or env): socket `/run/chef/agent.sock`, artifacts
 
 ### Backends
 
-- **auto** (default): tries local Ollama first (`CHEF_OLLAMA_URL`, default `http://127.0.0.1:11434`) via `/api/chat` with JSON output/tool_calls support; selects `CHEF_MODEL` if set and available, otherwise resolves an installed model from `/api/tags` (preferring `llama3.2:latest`, then `qwen3.5:4b`, `chef-lab-agent:latest`, else the first listed); requests disable thinking for qwen3/chef-lab models, keeps the model loaded (`keep_alive=10m`), uses `CHEF_MODEL_TIMEOUT` (default 90 s, clamped 10–300 s), and retries transient failures once; on failure falls back to the deterministic heuristic planner. No Ollama is bundled in the image.
-- **openai**: OpenAI-compatible `/chat/completions` server, enabled only when `CHEF_OPENAI_BASE` is set or `--backend openai` is chosen. Optional `CHEF_OPENAI_API_KEY`, `CHEF_OPENAI_MODEL`.
-- **heuristic**: deterministic goal-to-tool planner used for offline verification and fallback. Handles terminal launch, system status, disk space, screenshot, mouse move/click, keyboard text, a build/continue OS iteration (inspect kernel/memory/disk, write `/root/chef-workspace/os-build/PLAN.md`, verify it, capture a screenshot), and defaults to `uname -a; uptime` then summarizes the last tool result.
-- **ollama / openai** selections still fall back to heuristic on connection/parse errors.
+- **auto** (default): embedded local `llama-server` first when `CHEF_LLAMA_URL` is set (the live image's `chef-session` exports it once `chef-modeld` reports ready), then `OpenAIBackend` when `CHEF_OPENAI_BASE` is set, then `OllamaBackend` only when `CHEF_OLLAMA_URL` is set, otherwise `HeuristicBackend`. No implicit Ollama default and no fake backend error when no model is configured.
+- **llama**: `LlamaServerBackend` calls OpenAI-compatible `/v1/chat/completions` on `CHEF_LLAMA_URL` (default `http://127.0.0.1:11435`) with native `tools`/tool_calls, model name `CHEF_LLAMA_MODEL` (default `local`), bearer key from `CHEF_LLAMA_API_KEY` or `CHEF_LLAMA_KEY_FILE` (default `/run/chef/llama.key`), `CHEF_MODEL_TIMEOUT` default 90 s, retries transient failures once, and falls back to heuristic on failure. Pure greetings (`hi`, `hello`, ...) are answered by the model without tools. Deterministic safety goals (workspace file requests, build/continue, status/disk/screenshot/terminal/input/list/read) are handled by the deterministic planner and attributed to `heuristic`; all other goals go to the model. `describe()` reports `mode=local` for loopback URLs and checks `/run/chef/model.status.json` (`CHEF_MODEL_STATUS_FILE`), reporting `offline` if the supervisor is not ready.
+- **ollama**: optional external Ollama via `/api/chat` (`CHEF_OLLAMA_URL`; model resolved from `CHEF_MODEL` or `/api/tags`, preferring `llama3.2:latest`, `qwen3.5:4b`, `chef-lab-agent:latest`, else first listed; `keep_alive=10m`, `CHEF_MODEL_TIMEOUT` default 90 s, retries once, heuristic fallback). `describe()` reports `mode=relay` when configured/healthy.
+- **openai**: OpenAI-compatible `/chat/completions` server, enabled only when `CHEF_OPENAI_BASE` is set or `--backend openai` is chosen. Optional `CHEF_OPENAI_API_KEY`, `CHEF_OPENAI_MODEL`; `describe()` reports `mode=external`.
+- **heuristic**: deterministic goal-to-tool planner used for offline verification and fallback. Handles terminal launch, system status, disk space, screenshot, mouse move/click, keyboard text, workspace file create/read/list (including bare filenames like `test.txt` -> `/root/chef-workspace/test.txt`), and a build/continue OS iteration (inspect kernel/memory/disk, write `/root/chef-workspace/os-build/PLAN.md`, verify it, capture a screenshot), and defaults to `uname -a; uptime` then summarizes the last tool result.
+- Completion gate: when a goal requests a workspace/tmp file, the task only counts as completed if the file exists; when it also asks to verify/read back/check/confirm, a successful `file_ops read` of that exact path (or a content-reading shell command containing the path) must be present in the task steps.
+- **ollama / openai / llama** selections still fall back to heuristic on connection/parse errors.
 
 The model system prompt requires exactly one JSON object per step: `{"thought": "...", "tool": "<name>", "args": {...}}` or `{"thought": "...", "final": "..."}`. Tool names are validated against the schema set. `MAX_STEPS = 24` per task by default (`CHEF_MAX_STEPS`, clamped 1–100); exceeding it ends the task with status `stopped`.
 
@@ -176,16 +188,17 @@ Subcommands: `serial-tail [-n N] [-f]`, `token`, `health`, `wait --timeout`, `st
 
 ## 6. QEMU and verification
 
-`scripts/run_qemu.sh` (env: `QEMU_DISPLAY=auto|none|gtk|sdl`, `QEMU_HTTP_PORT=18787`, `QEMU_SERIAL_LOG`, `QEMU_MEM=4096`, `QEMU_SMP=4`, `QEMU_ACCEL=auto|tcg|kvm`, `QEMU_UEFI=0|1`, `QEMU_HOST_OLLAMA=auto|1|0`, `QEMU_EXTRA`):
+`scripts/run_qemu.sh` (env: `QEMU_DISPLAY=auto|none|gtk|sdl`, `QEMU_HTTP_PORT=18787`, `QEMU_SERIAL_LOG`, `QEMU_MEM=4096`, `QEMU_SMP=4`, `QEMU_ACCEL=auto|tcg|kvm`, `QEMU_UEFI=0|1`, `QEMU_HOST_OLLAMA=0|1|auto` default `0`, `QEMU_MODEL_DISK=path`, `QEMU_EXTRA`):
 
 - machine `pc`, `-vga std`, `-usb -device usb-tablet`, `-device e1000,netdev=net0`, user networking with `hostfwd=tcp:127.0.0.1:18787-:8787`;
-- with `QEMU_HOST_OLLAMA` auto/1 and host Ollama reachable at `127.0.0.1:11434`, appends `guestfwd=tcp:10.0.2.100:11434-cmd:nc -N 127.0.0.1 11434` (fallback `socat`, warning if neither is installed) so the guest reaches the host model server through a fresh relay per connection; `QEMU_HOST_OLLAMA=0` disables it;
+- with `QEMU_HOST_OLLAMA` `1` or `auto` and host Ollama reachable at `127.0.0.1:11434`, appends `guestfwd=tcp:10.0.2.100:11434-cmd:nc -N 127.0.0.1 11434` (fallback `socat`, warning if neither is installed) so the guest reaches the host model server through a fresh relay per connection; default `0` disables the relay and guest external fallback requires explicit configuration;
+- `QEMU_MODEL_DISK=/path/model.img` attaches a raw disk read-only over virtio (`if=virtio,readonly=on`), which `chef-modeld` scans for `.gguf` files;
 - KVM if `/dev/kvm` is readable/writable and not overridden, otherwise `-accel tcg,thread=multi -cpu max`;
 - serial to a file (`-serial file:...`), monitor disabled, `-display none|gtk|sdl` (`auto` picks gtk when a display is present, else none);
 - `QEMU_UEFI=1` attaches OVMF code (read-only pflash) + a copied vars pflash; default uses SeaBIOS;
 - `-L` picks the QEMU data directory containing `bios.bin` from available prefixes (host/user-space fallback); a harmless `kvmvapic.bin` missing warning may appear with the partial user-space share.
 
-`scripts/verify.sh` boots headless (`QEMU_DISPLAY=none`, TCG by default, `QEMU_HOST_OLLAMA=0` for determinism), waits up to `VERIFY_BOOT_TIMEOUT` (300 s) for `SESSION_READY` in serial, then runs (10 groups): health check including kernel/root-uid/autopilot/max_steps assertions; compositor/dashboard/window/process assertions; non-blank PNG capture (dimensions, size, stddev); absolute mouse move (`317,241`) verified via UI state; opening a terminal through a goal and typing `echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt` via `input_keyboard` plus `Return`, verified by reading the file through `run_shell`; two test goals asserting `completed`; a file-creation goal (`/root/chef-workspace/agent-filecheck.txt` with content `chef-file-ok`, read back to verify) asserting `completed`, `steps_count >= 2`, and the on-disk file/content; build/continue goals asserting a completed build iteration, the agent-created `PLAN.md`, `POST /continue`, and `POST /autopilot` on/off state; policy probes (safe `df -h /` ok, `rm -rf /tmp/...` gets approval gate, `rm -rf /` blocked, unlisted `find -delete`, credential path with `/./`, glob and input-redirection expansion, env-prefix assignment, out-of-workspace cwd, token-file read, recursive search not leaking credential files); SQLite history presence and screenshot artifact; final state snapshot. QEMU is killed on exit via trap.
+`scripts/verify.sh` boots headless (`QEMU_DISPLAY=none`, TCG by default, `QEMU_HOST_OLLAMA=0` for determinism and to force the embedded model path), waits up to `VERIFY_BOOT_TIMEOUT` (300 s) for `SESSION_READY` in serial, then runs (11 groups): health check including kernel/root-uid/autopilot/max_steps and embedded `llama-server` `mode=local`, supervisor ready, no model errors assertions; compositor/dashboard/window/process assertions; non-blank PNG capture (dimensions, size, stddev); absolute mouse move (`317,241`) verified via UI state; opening a terminal through a goal and typing `echo CHEFOS_KEY_INPUT_OK > /root/chef-workspace/input_check.txt` via `input_keyboard` plus `Return`, verified by reading the file through `run_shell`; `hi` answered by the embedded local model (no offline fallback); `create test.txt in /root/chef-workspace and verify it` asserting a `file_ops read` step on the exact path and readback content with no `agent-created.txt`; two test goals asserting `completed`; a file-creation goal (`/root/chef-workspace/agent-filecheck.txt` with content `chef-file-ok`, read back to verify) asserting `completed`, `steps_count >= 2`, and the on-disk file/content; build/continue goals asserting a completed build iteration, the agent-created `PLAN.md`, `POST /continue`, and `POST /autopilot` on/off state; policy probes (safe `df -h /` ok, `rm -rf /tmp/...` gets approval gate, `rm -rf /` blocked, unlisted `find -delete`, credential path with `/./`, glob and input-redirection expansion, env-prefix assignment, out-of-workspace cwd, token-file read, recursive search not leaking credential files); SQLite history presence and screenshot artifact; final state snapshot. QEMU is killed on exit via trap.
 
 ## 7. VirtualBox guide
 
@@ -233,7 +246,8 @@ Notes and troubleshooting:
 - **Single-user prototype trust model**: automatic root GUI login (`tty1`), passwordless root serial shell (`ttyS0`), no display manager auth, Xorg local socket with `-ac` on `-nolisten tcp`. Anyone with console/serial access is root. Not suitable as-is for multi-user or exposed hosts.
 - **Agent API**: random 192-bit bearer token per boot, written 0600 in tmpfs and announced on serial for host tooling. HTTP is plaintext and bound to `0.0.0.0:8787` inside the guest so NAT port-forwarding works; host forwarding defaults to `127.0.0.1:18787`. Do not expose the guest or forwarded port beyond the host. The Unix socket is root-only (0600) and has no token. The serial log itself contains the token; `run_qemu.sh`/`verify.sh` use `umask 077` and pre-create the serial log mode `0600`, and `verify.sh` keeps `build/verify` mode `0700` with freshly recreated artifacts mode `0600`. Treat the serial log and any API token as root-equivalent secrets.
 - **Policy is not a sandbox**: shell execution runs as root, and the classifier is a read-only allowlist (fail-closed to `confirm`) plus blocklist regexes. `input_mouse`/`input_keyboard` are safe-class perception/input actions by design, so typing or clicking inside a focused terminal can execute commands without an approval prompt; the bearer token holder is therefore effectively root-equivalent inside the guest, just as a console user is. Approval prompts are a guardrail for routine agent autonomy, not a boundary against a malicious token holder or model. **Autopilot** (`POST /autopilot`) is an explicit session-level opt-in, default off, that auto-approves `confirm`-class actions while never executing `blocked` ones; it resets on reboot and any token holder can enable it. A motivated model/user can still find legitimate shell/mutating paths to approve; explicit user approval (or deliberate Autopilot) is the control for mutating actions, and blocked patterns are best-effort guardrails. SSH/Tailscale/remote model endpoints are optional and disabled unless configured; do not enable them on untrusted networks without adding OS-level isolation. If an OpenAI-compatible remote backend is configured, the goal and tool observations (including shell output and UI metadata; screenshots stay local unless the backend request includes them—it currently sends text only) leave the guest to that endpoint; local Ollama, the QEMU host Ollama relay (guest -> host loopback only), or heuristic keeps data local to the host/VM.
-- **Host Ollama relay**: `run_qemu.sh` only enables `guestfwd` when host `127.0.0.1:11434` is reachable and `QEMU_HOST_OLLAMA != 0`; the relay target is fixed to host loopback `127.0.0.1:11434`, so the guest cannot reach other host services through it. The relay exposes the host's local Ollama HTTP API (not only `/api/chat`, but also model listing/pull/delete endpoints), so leave `QEMU_HOST_OLLAMA=0` or set a custom `CHEF_OLLAMA_URL` in the guest (`CHEF_DETECT_HOST_OLLAMA=0` skips auto-detection) when that is not desired. The `nc`/`socat` relay command is a host-side process spawned by QEMU per guest connection; the guest model endpoint sees the goal text and tool observations sent to Ollama, same as a local Ollama server.
-- **Heuristic fallback** is deterministic and limited to common demo/verification goals; connect a local Ollama or OpenAI-compatible endpoint for general reasoning. Model calls are retried once then fall back.
+- **Host Ollama relay (opt-in)**: `run_qemu.sh` defaults `QEMU_HOST_OLLAMA=0`; only `QEMU_HOST_OLLAMA=1` (or `auto`) enables `guestfwd` when host `127.0.0.1:11434` is reachable. The relay target is fixed to host loopback `127.0.0.1:11434`, so the guest cannot reach other host services through it. The relay exposes the host's local Ollama HTTP API (not only `/api/chat`, but also model listing/pull/delete endpoints), so leave `QEMU_HOST_OLLAMA=0` unless needed; in the guest, use explicit `CHEF_OLLAMA_URL`/`chef.ollama_url=` or opt-in `chef.detect_host_ollama=1` (`CHEF_DETECT_HOST_OLLAMA=1`). The `nc`/`socat` relay command is a host-side process spawned by QEMU per guest connection; the guest model endpoint sees the goal text and tool observations sent to Ollama, same as a local Ollama server.
+- **Embedded local model**: `chef-modeld` launches `llama-server` on `127.0.0.1:11435` only, with `--no-webui` and an API key generated per boot (or `CHEF_LLAMA_API_KEY`) stored 0600 in `/run/chef/llama.key` inside a 0700 `/run/chef`; `/v1/chat/completions` requires the bearer key. Model discovery rejects symlinks escaping the model root via realpath checks; attached model disks are mounted read-only with `nosuid,nodev,noexec` under `/run/chef/model-disks` and unmounted on supervisor exit. The GGUF itself is parsed by `llama.cpp`, so a maliciously crafted model file is untrusted input to the local inference runtime; attach only models you trust. The pinned baked model is downloaded at build time from Hugging Face and verified against a fixed SHA-256 before inclusion.
+- **Heuristic fallback** is deterministic and limited to common demo/verification goals; the embedded local model or an explicitly configured Ollama/OpenAI-compatible endpoint handles general reasoning. Model calls are retried once then fall back.
 - **Rootfs package scripts skipped**: `apk --no-scripts` avoids post-install script execution requirements during unprivileged builds; the session/init scripts perform the needed runtime setup. ImageMagic, fontconfig and udev caches generate at boot into the writable overlay.
 - **Not implemented by design (kept minimal)**: persistence, multi-user accounts, SSH/Tailscale packages, GUI session manager, sandboxed tool execution, 32-bit UEFI, Secure Boot signing.

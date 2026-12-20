@@ -19,7 +19,7 @@ clean:
 	rm -rf build dist
 
 help:
-	@echo "make iso       Build dist/chef-os.iso (UEFI + BIOS hybrid)"
+	@echo "make iso       Build dist/chef-os.iso (UEFI + BIOS hybrid; CHEF_BAKE_MODEL=0 for lite ISO)"
 	@echo "make rootfs    Build/cache the Alpine rootfs used by the ISO"
 	@echo "make run-qemu  Build ISO and boot it in QEMU"
 	@echo "make verify    Boot headless QEMU and run end-to-end agent/GUI checks"

@@ -23,15 +23,24 @@ PACKAGES=(
   font-dejavu font-misc-misc xkeyboard-config imagemagick
 )
 
-# Kernel modules needed by QEMU and VirtualBox (plus their dependencies).
+# Embedded local inference (Alpine edge llama.cpp + its edge OpenSSL runtime).
+# Pinned versions keep the live image reproducible; the base stays on v3.21.
+EDGE_PACKAGES=(
+  libssl3=3.5.10-r0 libcrypto3=3.5.10-r0
+  llama-server=1.1.1-r0 llama-cli=1.1.1-r0
+)
+
+# Kernel modules needed by QEMU and VirtualBox (plus their dependencies),
+# including read-only model-disk filesystems and USB/SATA/virtio storage.
 FEATURE_MODULES=(
   isofs squashfs overlay loop sr_mod cdrom ata_piix ahci sd_mod
   virtio_blk virtio_scsi virtio_pci virtio-gpu bochs vmwgfx vboxvideo simpledrm qxl
   evdev psmouse usbhid hid_generic hid_multitouch xhci-pci ehci-pci uhci-hcd usbcore
   virtio_net e1000 e1000e af_packet
+  ext4 vfat fat exfat ntfs3 nls_cp437 nls_utf8 nls_iso8859_1 usb-storage uas
 )
 
-if [ "${FORCE_ROOTFS:-0}" != "1" ] && [ -x "$ROOTFS/bin/busybox" ] && [ -f "$MARKER" ] && [ -f "$BUILD_DIR/kernel/vmlinuz-lts" ]; then
+if [ "${FORCE_ROOTFS:-0}" != "1" ] && [ -x "$ROOTFS/bin/busybox" ] && [ -x "$ROOTFS/usr/bin/llama-server" ] && [ -f "$MARKER" ] && [ -f "$BUILD_DIR/kernel/vmlinuz-lts" ]; then
   echo "[rootfs] reusing cached $ROOTFS"
   exit 0
 fi
@@ -80,6 +89,17 @@ echo "[rootfs] installing userspace + display stack (user-space apk --root)"
   --repository "$ALPINE_MIRROR/$ALPINE_BRANCH/community" \
   --no-scripts --cache-dir "$CACHE_DIR/apk" \
   add "${PACKAGES[@]}" >"$BUILD_DIR/apk-install.log" 2>&1 || {
+    tail -40 "$BUILD_DIR/apk-install.log"
+    exit 1
+  }
+echo "[rootfs] installing embedded llama.cpp runtime"
+"$APK" --root "$ROOTFS" --arch x86_64 \
+  --repository "$ALPINE_MIRROR/$ALPINE_BRANCH/main" \
+  --repository "$ALPINE_MIRROR/$ALPINE_BRANCH/community" \
+  --repository "$ALPINE_MIRROR/edge/main" \
+  --repository "$ALPINE_MIRROR/edge/community" \
+  --no-scripts --no-cache \
+  add "${EDGE_PACKAGES[@]}" >>"$BUILD_DIR/apk-install.log" 2>&1 || {
     tail -40 "$BUILD_DIR/apk-install.log"
     exit 1
   }

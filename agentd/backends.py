@@ -1,4 +1,4 @@
-"""Model backends: local Ollama, optional OpenAI-compatible endpoint, deterministic fallback."""
+"""Model backends: embedded llama.cpp, local Ollama, optional OpenAI-compatible endpoint, deterministic fallback."""
 
 import json
 import os
@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .tools import TOOL_SCHEMAS
@@ -34,8 +35,36 @@ SYSTEM_PROMPT = (
 )
 
 
+LLAMA_SYSTEM_PROMPT = (
+    "You are Chef OS, a local root agent on Alpine Linux. You act on the machine only through tools. "
+    "Never claim success without a tool result; never answer machine state from memory. "
+    "Call exactly one tool per turn. Only skip tools for pure greetings (hi, hello) or when previous "
+    "tool observations already complete the goal; then reply briefly with no tool call. "
+    "System status: call run_shell with cmd 'uname -a; uptime; head -3 /proc/meminfo'. "
+    "Screenshot: call capture_screen with {}. Open terminal: call run_shell with cmd "
+    "'xterm -title Chef Terminal >/dev/null 2>&1 &'. "
+    "Create file: call file_ops action=write with exact path and content; verify: call file_ops "
+    "action=read with the same path. Bare test.txt means /root/chef-workspace/test.txt. "
+    "Continue building: run_shell to inspect kernel/memory/disk, file_ops write "
+    "/root/chef-workspace/os-build/PLAN.md, run_shell cat it, capture_screen."
+)
+
+
 MODEL_RETRIES = 2
 MODEL_TIMEOUT = 90
+# Model endpoints (especially loopback with a per-boot key) must not be routed via env proxies.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+_GREETING_RE = re.compile(
+    r"^\s*(hi|hello|hey|howdy|yo|greetings|good\s+(?:morning|afternoon|evening))"
+    r"(?:\s+(?:there|chef|assistant))?[\s!,.?]*$",
+    re.I,
+)
+
+
+def _is_pure_greeting(goal):
+    return bool(_GREETING_RE.match(goal or ""))
 
 
 def _call_with_retry(fn, attempts=MODEL_RETRIES):
@@ -92,22 +121,48 @@ def _history_text(history):
 
 
 _FILE_CREATE_RE = re.compile(r"\b(create|write|save|make|touch)\b", re.I)
-_FILE_PATH_RE = re.compile(r"(/root/chef-workspace/[^\s'\"`;,]+|/tmp/[^\s'\"`;,]+)")
+_FILE_PATH_RE = re.compile(r"(/root/chef-workspace(?:/[^\s'\"`;,)]*)?|/tmp(?:/[^\s'\"`;,)]*)?)")
+_BARE_FILE_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+\.[A-Za-z0-9_-]+)[\"']?")
+_BARE_AFTER_CREATE_RE = re.compile(
+    r"\b(?:create|write|save|make|touch)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:file\s+)?"
+    r"(?:named\s+|called\s+)?[\"']?([A-Za-z0-9_.-]+\.[A-Za-z0-9_-]+)[\"']?",
+    re.I,
+)
+
+
+def _file_target(goal):
+    """Resolve an explicitly requested workspace/tmp file, including a bare name plus directory."""
+    match = _FILE_PATH_RE.search(goal)
+    if match:
+        path = match.group(1).rstrip(".)]")
+        bare = _BARE_FILE_RE.search(goal)
+        bare_name = os.path.basename(bare.group(1)) if bare else ""
+        path_is_dir = path in ("/root/chef-workspace", "/tmp") or path.endswith("/") or (
+            bare_name and bare_name != os.path.basename(path)
+            and (os.path.isdir(path) or re.search(r"\bin\s+" + re.escape(path), goal, re.I))
+        )
+        if path_is_dir:
+            if not bare_name:
+                return None
+            path = os.path.join(path.rstrip("/"), bare_name)
+        if not (path == "/root/chef-workspace" or path.startswith("/root/chef-workspace/") or path.startswith("/tmp/")):
+            return None
+        return path
+    bare = _BARE_AFTER_CREATE_RE.search(goal) or _BARE_FILE_RE.search(goal)
+    if not bare:
+        return None
+    name = os.path.basename(bare.group(1))
+    if not name or name in (".", ".."):
+        return None
+    return os.path.join("/root/chef-workspace", name)
 
 
 def _heuristic_file_request(goal):
     """Extract (path, content) for simple create/write-file goals in the offline planner."""
     if not _FILE_CREATE_RE.search(goal):
         return None
-    if "file" not in goal.lower() and not _FILE_PATH_RE.search(goal):
-        return None
-    match = _FILE_PATH_RE.search(goal)
-    if match:
-        path = match.group(1).rstrip(".)]")
-    else:
-        named = re.search(r"\b(?:named|called)\s+[\"']?([\w.-]+)", goal, re.I)
-        path = os.path.join("/root/chef-workspace", named.group(1)) if named else "/root/chef-workspace/agent-created.txt"
-    if not (path.startswith("/root/chef-workspace/") or path.startswith("/tmp/")):
+    path = _file_target(goal)
+    if not path:
         return None
     content = "Chef OS agent created this file.\n"
     km = re.search(
@@ -120,6 +175,76 @@ def _heuristic_file_request(goal):
     elif "empty" in goal.lower():
         content = ""
     return path, content
+
+
+def _is_build_goal(goal):
+    g = (goal or "").lower()
+    return any(w in g for w in (
+        "build the os", "building the os", "building chef os", "create the os",
+        "creating the os", "creating chef os", "continue building", "continue improving",
+        "improve the os", "continue the os", "keep building", "os-build",
+    )) or g.strip() == "continue" or g.startswith("continue ")
+
+
+def _is_status_goal(goal):
+    g = (goal or "").lower()
+    return bool(re.search(r"system status|\b(cpu|memory|ram|load|uptime)\b", g))
+
+
+def _is_disk_goal(goal):
+    g = (goal or "").lower()
+    return bool(re.search(r"\b(disk|space|storage|filesystem|df)\b", g))
+
+
+def _is_screenshot_goal(goal):
+    g = (goal or "").lower()
+    return any(w in g for w in ("screenshot", "capture screen", "see the screen", "screen shot"))
+
+
+def _is_terminal_goal(goal):
+    g = (goal or "").lower()
+    return any(w in g for w in ("open terminal", "launch terminal", "start terminal"))
+
+
+def _is_list_goal(goal):
+    g = (goal or "").lower()
+    return any(w in g for w in (
+        "file path", "file paths", "list files", "list the files", "show files",
+        "show me the files", "show the files", "what files", "list workspace",
+        "workspace files", "ls ",
+    ))
+
+
+def _is_read_goal(goal):
+    g = (goal or "").lower()
+    return bool(_FILE_PATH_RE.search(goal or "")) and not _FILE_CREATE_RE.search(goal or "") and any(
+        w in g for w in ("read", "show me", "show the", "cat ", "content", "display")
+    )
+
+
+def _is_mouse_goal(goal):
+    g = (goal or "").lower()
+    return any(w in g for w in ("mouse", "click", "pointer"))
+
+
+def _is_type_goal(goal):
+    return bool(re.search(r"\btype\s+", (goal or "").lower()))
+
+
+def _deterministic_safety_goal(goal):
+    """Goals the offline planner handles more reliably than a tiny local model."""
+    return bool(
+        _heuristic_file_request(goal)
+        or _is_build_goal(goal)
+        or _is_status_goal(goal)
+        or _is_disk_goal(goal)
+        or _is_screenshot_goal(goal)
+        or _is_terminal_goal(goal)
+        or _is_mouse_goal(goal)
+        or _is_type_goal(goal)
+        or _is_list_goal(goal)
+        or _is_read_goal(goal)
+    )
 
 
 class HeuristicBackend:
@@ -149,11 +274,7 @@ class HeuristicBackend:
                 detail = "error: " + str(res.get("error") or res.get("stderr") or "unknown")[:500]
             return {"thought": "returning final summary", "final": f"{prefix} {detail}"[:4000]}
 
-        wants_build = any(w in g for w in (
-            "build the os", "building the os", "building chef os", "create the os",
-            "creating the os", "creating chef os", "continue building", "continue improving",
-            "improve the os", "continue the os", "keep building", "os-build",
-        )) or g.strip() == "continue" or g.startswith("continue ")
+        wants_build = _is_build_goal(goal)
         if wants_build:
             if not has("run_shell", lambda a: "uname -sr" in str(a.get("cmd", "")) and "df -h" in str(a.get("cmd", ""))):
                 return {"thought": "Inspecting the live kernel, memory and disk baseline before building.",
@@ -214,12 +335,12 @@ class HeuristicBackend:
                         "args": {"action": "read", "path": path}}
             return final_from_last(f"Created and verified {path}.")
 
-        wants_terminal = any(w in g for w in ("open terminal", "launch terminal", "start terminal"))
-        wants_disk = any(w in g for w in ("disk", "space", "storage", "filesystem", "df "))
-        wants_status = any(w in g for w in ("system status", "cpu", "memory", "ram", "load", "uptime"))
-        wants_shot = any(w in g for w in ("screenshot", "capture screen", "see the screen", "screen shot"))
-        wants_mouse = any(w in g for w in ("mouse", "click", "pointer"))
-        wants_type = bool(re.search(r"\btype\s+", g))
+        wants_terminal = _is_terminal_goal(goal)
+        wants_disk = _is_disk_goal(goal)
+        wants_status = _is_status_goal(goal)
+        wants_shot = _is_screenshot_goal(goal)
+        wants_mouse = _is_mouse_goal(goal)
+        wants_type = _is_type_goal(goal)
 
         if wants_terminal and not has("run_shell", lambda a: "xterm" in str(a.get("cmd", ""))):
             return {"thought": "Opening a terminal window on the live display.",
@@ -250,24 +371,19 @@ class HeuristicBackend:
             return {"thought": "Capturing the live screen for inspection.",
                     "tool": "capture_screen",
                     "args": {}}
-        wants_list = any(w in g for w in (
-            "file path", "file paths", "list files", "list the files", "show files",
-            "show me the files", "show the files", "what files", "list workspace",
-            "workspace files", "ls ",
-        ))
+        wants_list = _is_list_goal(goal)
         if wants_list and not has("file_ops", lambda a: str(a.get("action", "")).lower() == "list"):
             return {"thought": "Listing files in the agent workspace.",
                     "tool": "file_ops",
                     "args": {"action": "list"}}
-        read_path = _FILE_PATH_RE.search(goal)
-        wants_read = bool(read_path) and not _FILE_CREATE_RE.search(goal) and any(
-            w in g for w in ("read", "show me", "show the", "cat ", "content", "display")
-        )
-        if wants_read and not has("file_ops", lambda a: str(a.get("action", "")).lower() == "read" and a.get("path") == read_path.group(1).rstrip(".)]")):
-            path = read_path.group(1).rstrip(".)]")
-            return {"thought": f"Reading {path} from the workspace.",
-                    "tool": "file_ops",
-                    "args": {"action": "read", "path": path}}
+        if _is_read_goal(goal):
+            read_path = _FILE_PATH_RE.search(goal)
+            if read_path:
+                path = read_path.group(1).rstrip(".)]")
+                if not has("file_ops", lambda a: str(a.get("action", "")).lower() == "read" and a.get("path") == path):
+                    return {"thought": f"Reading {path} from the workspace.",
+                            "tool": "file_ops",
+                            "args": {"action": "read", "path": path}}
         if history:
             return final_from_last()
         return {
@@ -283,7 +399,173 @@ class HeuristicBackend:
         }
 
     def describe(self):
-        return {"name": self.name, "model": None, "endpoint": None, "fallback": None}
+        return {"name": self.name, "model": None, "endpoint": None, "fallback": None, "mode": "offline"}
+
+
+class LlamaServerBackend:
+    """Embedded llama.cpp server over its OpenAI-compatible API, with native tool calls."""
+
+    fallback = HeuristicBackend()
+    name = "llama-server"
+
+    def __init__(self, url=None, model=None, api_key=None, key_file=None):
+        self.url = (url or os.environ.get("CHEF_LLAMA_URL") or "http://127.0.0.1:11435").rstrip("/")
+        self.model = model or os.environ.get("CHEF_LLAMA_MODEL") or "local"
+        self.api_key = api_key if api_key is not None else os.environ.get("CHEF_LLAMA_API_KEY", "")
+        host = (urllib.parse.urlparse(self.url).hostname or "").lower()
+        self.loopback = host in ("127.0.0.1", "localhost", "::1")
+        # Only send the embedded server's per-boot key back to loopback by default.
+        self.key_file = key_file or os.environ.get("CHEF_LLAMA_KEY_FILE") or (
+            "/run/chef/llama.key" if self.loopback else "")
+        self.last_error = None
+        self.timeout = MODEL_TIMEOUT
+        try:
+            self.timeout = max(10, min(300, int(os.environ.get("CHEF_MODEL_TIMEOUT", MODEL_TIMEOUT) or MODEL_TIMEOUT)))
+        except (TypeError, ValueError):
+            pass
+
+    def _key(self):
+        if self.api_key:
+            return self.api_key
+        if not self.key_file:
+            return ""
+        try:
+            with open(self.key_file, "r", encoding="utf-8") as fh:
+                return fh.read(512).strip()[:256]
+        except OSError:
+            return ""
+
+    def _tools(self):
+        tools = []
+        for tool in TOOL_SCHEMAS:
+            props = {name: {"type": "string"} for name in (tool.get("args") or {})}
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "parameters": {"type": "object", "properties": props, "additionalProperties": False},
+                },
+            })
+        return tools
+
+    def _chat(self, payload):
+        headers = {"Content-Type": "application/json"}
+        key = self._key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(
+            self.url + "/v1/chat/completions", data=json.dumps(payload).encode("utf-8"),
+            method="POST", headers=headers,
+        )
+        with _NO_PROXY_OPENER.open(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("model returned no choices")
+        return choices[0].get("message") or {}
+
+    def _greet(self, goal):
+        msg = self._chat({
+            "model": self.model,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": 24,
+            "messages": [
+                {"role": "system", "content": "You are Chef OS on Alpine Linux. Reply to the user's greeting in one short sentence."},
+                {"role": "user", "content": goal},
+            ],
+        })
+        content = (msg.get("content") or "").strip()
+        if not content:
+            raise ValueError("empty model response")
+        return {"thought": "", "final": content[:4000]}
+
+    def _call(self, goal, history):
+        if not history and _is_pure_greeting(goal):
+            return self._greet(goal)
+        prompt = (
+            f"Goal: {goal}\n\nPrevious tool steps:\n{_history_text(history)}\n\n"
+            "Next action or final answer:"
+        )
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": 260,
+            "messages": [
+                {"role": "system", "content": LLAMA_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "tools": self._tools(),
+            "tool_choice": "auto",
+        }
+        msg = self._chat(payload)
+        calls = msg.get("tool_calls") or []
+        if calls:
+            call = (calls[0] or {}).get("function") or {}
+            args = call.get("arguments") or {}
+            if isinstance(args, str):
+                args = json.loads(args) if args.strip() else {}
+            return _normalize({"thought": msg.get("content") or "", "tool": call.get("name"), "args": args})
+        content = (msg.get("content") or "").strip()
+        if content.startswith("{"):
+            try:
+                obj = _strip_json(content)
+            except (ValueError, json.JSONDecodeError):
+                obj = None
+            if isinstance(obj, dict) and ("tool" in obj or "final" in obj):
+                return _normalize(obj)
+        if not content:
+            raise ValueError("empty model response")
+        return {"thought": "", "final": content[:4000]}
+
+    def next_action(self, goal, history, tool_schemas=None):
+        if _deterministic_safety_goal(goal):
+            action = self.fallback.next_action(goal, history, tool_schemas)
+            action["_backend"] = "heuristic"
+            return action
+        try:
+            action = _call_with_retry(lambda: self._call(goal, history))
+            action["_backend"] = self.name
+            self.last_error = None
+            return action
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+            action = self.fallback.next_action(goal, history, tool_schemas)
+            action["_backend"] = "heuristic-fallback"
+            action["_fallback_error"] = self.last_error
+            return action
+
+    def describe(self):
+        mode = "local" if self.loopback else "external"
+        if self.last_error:
+            mode = "offline"
+        out = {
+            "name": self.name,
+            "model": self.model,
+            "endpoint": self.url,
+            "fallback": "heuristic",
+            "mode": mode,
+            "ready": mode in ("local", "external"),
+        }
+        status_path = os.environ.get("CHEF_MODEL_STATUS_FILE", "/run/chef/model.status.json")
+        if self.loopback and status_path:
+            try:
+                with open(status_path, "r", encoding="utf-8") as fh:
+                    status = json.load(fh)
+                if status.get("endpoint") == self.url and status.get("state"):
+                    out["supervisor_state"] = status["state"]
+                    if status["state"] != "ready":
+                        out["mode"] = "offline"
+                        out["ready"] = False
+                    if status.get("error"):
+                        out["supervisor_error"] = str(status["error"])[:300]
+            except (OSError, ValueError, TypeError):
+                pass
+        if self.last_error:
+            out["last_error"] = self.last_error
+        return out
 
 
 class OllamaBackend:
@@ -386,7 +668,14 @@ class OllamaBackend:
             return action
 
     def describe(self):
-        out = {"name": "auto", "model": self.model, "endpoint": self.url, "fallback": "heuristic"}
+        out = {
+            "name": self.name,
+            "model": self.model,
+            "endpoint": self.url,
+            "fallback": "heuristic",
+            "mode": "offline" if self.last_error else "relay",
+            "ready": not self.last_error,
+        }
         if self.last_error:
             out["last_error"] = self.last_error
         return out
@@ -446,7 +735,14 @@ class OpenAIBackend:
             return action
 
     def describe(self):
-        out = {"name": self.name, "model": self.model, "endpoint": self.base, "fallback": "heuristic"}
+        out = {
+            "name": self.name,
+            "model": self.model,
+            "endpoint": self.base,
+            "fallback": "heuristic",
+            "mode": "offline" if self.last_error else "external",
+            "ready": not self.last_error,
+        }
         if self.last_error:
             out["last_error"] = self.last_error
         return out
@@ -456,11 +752,17 @@ def build_backend():
     choice = (os.environ.get("CHEF_AGENT_BACKEND") or "auto").lower()
     if choice == "heuristic":
         return HeuristicBackend()
-    if os.environ.get("CHEF_OPENAI_BASE"):
-        return OpenAIBackend()
-    if choice == "openai":
-        return OpenAIBackend()
+    if choice in ("llama", "local", "llama-server"):
+        return LlamaServerBackend()
     if choice == "ollama":
         return OllamaBackend()
-    # auto: local Ollama first, deterministic fallback when no server is reachable.
-    return OllamaBackend()
+    if choice == "openai":
+        return OpenAIBackend()
+    # auto: embedded local model first; external backends only when explicitly configured.
+    if os.environ.get("CHEF_LLAMA_URL"):
+        return LlamaServerBackend()
+    if os.environ.get("CHEF_OPENAI_BASE"):
+        return OpenAIBackend()
+    if os.environ.get("CHEF_OLLAMA_URL"):
+        return OllamaBackend()
+    return HeuristicBackend()

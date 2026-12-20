@@ -266,7 +266,12 @@ class AgentTools:
         cmd = str(args.get("cmd", "")).strip()
         if not cmd:
             return {"ok": False, "error": "cmd is required"}
-        timeout = max(1, min(120, int(args.get("timeout", 20) or 20)))
+        try:
+            timeout = int(args.get("timeout", 20) or 20)
+        except (TypeError, ValueError):
+            match = re.search(r"\d{1,9}", str(args.get("timeout", "")))
+            timeout = int(match.group()) if match else 20
+        timeout = max(1, min(120, timeout))
         cwd = str(args.get("cwd") or self.workspace)
         if not os.path.isdir(cwd):
             return {"ok": False, "error": f"cwd not found: {cwd}"}

@@ -2,7 +2,8 @@
 # Launch Chef OS live ISO in QEMU (BIOS). Works headless and with a GUI.
 # Env: QEMU_DISPLAY=auto|none|gtk|sdl, QEMU_HTTP_PORT=18787, QEMU_SERIAL_LOG=...,
 #      QEMU_MEM=4096, QEMU_SMP=4, QEMU_ACCEL=auto|tcg|kvm,
-#      QEMU_HOST_OLLAMA=auto|1|0 (expose host Ollama at guest 10.0.2.100:11434),
+#      QEMU_HOST_OLLAMA=0|1|auto (expose host Ollama at guest 10.0.2.100:11434; off unless set),
+#      QEMU_MODEL_DISK=path/to/gguf-disk.img (attached read-only via virtio),
 #      QEMU_EXTRA="..."
 set -euo pipefail
 umask 077
@@ -48,7 +49,7 @@ rm -f "$SERIAL_LOG"
 chmod 600 "$SERIAL_LOG"
 
 NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:8787"
-HOST_OLLAMA="${QEMU_HOST_OLLAMA:-auto}"
+HOST_OLLAMA="${QEMU_HOST_OLLAMA:-0}"
 if [ "$HOST_OLLAMA" != "0" ]; then
   if python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1).read(1)' >/dev/null 2>&1; then
     # cmd: spawns a fresh relay per guest connection (persistent chardevs only handle one connection).
@@ -119,6 +120,14 @@ case "$MODE" in
   sdl)  ARGS+=(-display sdl) ;;
   *)    echo "unknown QEMU_DISPLAY=$MODE (use auto|none|gtk|sdl)" >&2; exit 1 ;;
 esac
+if [ -n "${QEMU_MODEL_DISK:-}" ]; then
+  if [ ! -f "$QEMU_MODEL_DISK" ]; then
+    echo "QEMU_MODEL_DISK not found: $QEMU_MODEL_DISK" >&2
+    exit 1
+  fi
+  ARGS+=(-drive "file=$QEMU_MODEL_DISK,format=raw,if=virtio,readonly=on")
+  echo "[qemu] model disk attached read-only (virtio): $QEMU_MODEL_DISK"
+fi
 if [ -n "${QEMU_EXTRA:-}" ]; then
   # shellcheck disable=SC2206
   ARGS+=(${QEMU_EXTRA})

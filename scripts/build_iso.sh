@@ -9,7 +9,43 @@ ISO_PATH="$DIST_DIR/chef-os.iso"
 ROOTFS="$BUILD_DIR/rootfs"
 ISO_ROOT="$BUILD_DIR/iso_root"
 TOOLS_DIR="${CHEF_TOOLS:-$HOME/tools}"
-LIMINE_DIR="${LIMINE_DIR:-$TOOLS_DIR/limine/share/limine}"
+MODEL_NAME="qwen2.5-0.5b-instruct-q4_k_m.gguf"
+MODEL_URL="${CHEF_MODEL_URL:-https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/$MODEL_NAME}"
+MODEL_SHA256="${CHEF_MODEL_SHA256:-74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db}"
+MODEL_CACHE="$BUILD_DIR/cache/models/$MODEL_NAME"
+BAKE_MODEL="${CHEF_BAKE_MODEL:-1}"
+
+find_limine() {
+  local d
+  for d in "$@"; do
+    if [ -n "$d" ] && [ -f "$d/BOOTX64.EFI" ] && [ -f "$d/limine-bios-cd.bin" ] \
+       && [ -f "$d/limine-bios.sys" ] && [ -f "$d/limine-uefi-cd.bin" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ -n "${LIMINE_DIR:-}" ]; then
+  if ! FOUND_LIMINE="$(find_limine "$LIMINE_DIR" "$LIMINE_DIR/share/limine")"; then
+    echo "[iso] ERROR: Limine files not found in LIMINE_DIR=$LIMINE_DIR" >&2
+    echo "[iso] expected BOOTX64.EFI, limine-bios-cd.bin, limine-bios.sys, limine-uefi-cd.bin" >&2
+    exit 1
+  fi
+else
+  if ! FOUND_LIMINE="$(find_limine \
+      "$TOOLS_DIR/limine/share/limine" \
+      "$TOOLS_DIR/limine" \
+      "$TOOLS_DIR/share/limine" \
+      "$TOOLS_DIR" \
+      "$HOME/tools/limine/share/limine")"; then
+    echo "[iso] ERROR: Limine files not found under CHEF_TOOLS=$TOOLS_DIR" >&2
+    echo "[iso] set CHEF_TOOLS (tools root) or LIMINE_DIR (dir containing BOOTX64.EFI etc.)" >&2
+    exit 1
+  fi
+fi
+LIMINE_DIR="$FOUND_LIMINE"
 
 # User-space server toolchain fallbacks (harmless when absent on other hosts).
 for d in "$TOOLS_DIR/chefos-pkgs/root/usr/bin" "$TOOLS_DIR/qemu-local/usr/bin"; do
@@ -35,9 +71,38 @@ cp "$ROOT_DIR"/ui/*.py "$ROOTFS/usr/local/lib/chef-os/"
 find "$ROOTFS/usr/local/lib/chef-agent" "$ROOTFS/usr/local/lib/chef-os" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 chmod 0755 "$ROOTFS/etc/init.d/rcS" \
   "$ROOTFS/usr/local/bin/chef-session" \
+  "$ROOTFS/usr/local/bin/chef-modeld" \
   "$ROOTFS/usr/local/bin/chef-agentd" \
   "$ROOTFS/usr/local/bin/chef-ui" \
   "$ROOTFS/usr/local/bin/udhcpc.script"
+
+case "$BAKE_MODEL" in
+  1)
+    mkdir -p "$BUILD_DIR/cache/models"
+    if [ ! -s "$MODEL_CACHE" ]; then
+      echo "[iso] downloading pinned model $MODEL_NAME"
+      curl -fsSL --retry 3 --retry-delay 2 "$MODEL_URL" -o "$MODEL_CACHE.tmp"
+      mv "$MODEL_CACHE.tmp" "$MODEL_CACHE"
+    fi
+    if ! echo "$MODEL_SHA256  $MODEL_CACHE" | sha256sum -c - >/dev/null 2>&1; then
+      echo "[iso] ERROR: model checksum mismatch: $MODEL_CACHE" >&2
+      exit 1
+    fi
+    mkdir -p "$ROOTFS/usr/local/share/chef-models"
+    rm -f "$ROOTFS/usr/local/share/chef-models/"*.gguf
+    cp "$MODEL_CACHE" "$ROOTFS/usr/local/share/chef-models/$MODEL_NAME"
+    chmod 0644 "$ROOTFS/usr/local/share/chef-models/$MODEL_NAME"
+    echo "[iso] baked model $MODEL_NAME into /usr/local/share/chef-models"
+    ;;
+  0)
+    rm -rf "$ROOTFS/usr/local/share/chef-models"
+    echo "[iso] lite ISO: no baked model (attach a GGUF model disk or set CHEF_MODEL_PATH)"
+    ;;
+  *)
+    echo "[iso] ERROR: CHEF_BAKE_MODEL must be 1 (bake model) or 0 (lite ISO)" >&2
+    exit 1
+    ;;
+esac
 
 echo "[iso] building squashfs rootfs"
 rm -f "$BUILD_DIR/rootfs.sfs"

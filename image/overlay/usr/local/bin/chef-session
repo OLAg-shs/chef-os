@@ -1,9 +1,10 @@
 #!/bin/sh
-# Automatic live seat: Xorg + Openbox + chef-agentd + Chef UI dashboard.
+# Automatic live seat: Xorg + Openbox + embedded model + chef-agentd + Chef UI dashboard.
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export HOME=/root USER=root LOGNAME=root DISPLAY=:0
 export XDG_RUNTIME_DIR=/run/user/0
 export LIBGL_ALWAYS_SOFTWARE=1
+umask 077
 
 mkdir -p /run/chef/artifacts /run/user/0 /tmp/.X11-unix /root/.cache /root/chef-workspace
 chmod 700 /run/chef /run/user/0
@@ -12,8 +13,24 @@ log() {
   echo "CHEF_OS: $*" > /dev/console 2>/dev/null || true
 }
 
+MODELD_PID=""
+cleanup_modeld() {
+  if [ -n "$MODELD_PID" ]; then
+    kill "$MODELD_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup_modeld EXIT INT TERM
+
 log "session starting"
 rm -f /tmp/.X11-unix/X0
+
+# Start the local model supervisor early; its model load overlaps Xorg startup.
+MODEL_STATE="no-model"
+rm -f /run/chef/model.state /run/chef/model.status.json /run/chef/llama.url /run/chef/llama.model
+if [ -x /usr/local/bin/chef-modeld ]; then
+  /usr/local/bin/chef-modeld >/run/chef/modeld.out 2>&1 &
+  MODELD_PID=$!
+fi
 
 # Xorg on the primary VT. -nolisten tcp keeps X local to the VM; -ac avoids
 # needing an xauth cookie in this single-user live image.
@@ -27,7 +44,7 @@ while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 40 ]; do
 done
 if [ ! -S /tmp/.X11-unix/X0 ]; then
   log "ERROR Xorg did not start; see /run/chef/xorg.log"
-  tail -n 5 /run/chef/xorg.log > /dev/console 2>/dev/null || true
+  tail -n 5 /run/chef/xorg.log >/dev/console 2>/dev/null || true
   exit 1
 fi
 log "Xorg ready on :0"
@@ -42,46 +59,92 @@ fi
 /usr/bin/openbox --config-file /root/.config/openbox/rc.xml >/run/chef/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
-# Optional boot cmdline hint: chef.agent_http=0.0.0.0:8787 (used by run-qemu host bridge).
+# Optional boot cmdline hints: chef.agent_http=0.0.0.0:8787,
+# chef.ollama_url=http://host:11434, chef.detect_host_ollama=1.
 HTTP_BIND="127.0.0.1:8787"
+BOOT_OLLAMA_URL=""
+DETECT_HOST_OLLAMA="${CHEF_DETECT_HOST_OLLAMA:-0}"
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     chef.agent_http=*) HTTP_BIND="${arg#chef.agent_http=}" ;;
+    chef.ollama_url=*) BOOT_OLLAMA_URL="${arg#chef.ollama_url=}" ;;
+    chef.detect_host_ollama=*) DETECT_HOST_OLLAMA="${arg#chef.detect_host_ollama=}" ;;
   esac
 done
 
-# If the QEMU host relay (guestfwd 10.0.2.100:11434) exposes host Ollama, use it
-# unless the operator pinned CHEF_OLLAMA_URL explicitly.
-OLLAMA_PINNED=0
-if [ -n "${CHEF_OLLAMA_URL:-}" ]; then
-  OLLAMA_PINNED=1
-else
-  export CHEF_OLLAMA_URL="http://127.0.0.1:11434"
+# Wait for the local model supervisor to report ready (or unavailable/error)
+# before choosing the backend for chef-agentd.
+MODEL_WAIT="${CHEF_MODEL_WAIT:-180}"
+if [ -n "$MODELD_PID" ]; then
+  i=0
+  limit=$((MODEL_WAIT * 2))
+  while [ "$i" -lt "$limit" ]; do
+    MODEL_STATE=""
+    if [ -r /run/chef/model.state ]; then
+      IFS= read -r MODEL_STATE < /run/chef/model.state || true
+    fi
+    case "$MODEL_STATE" in
+      ready|no-model|error) break ;;
+    esac
+    if ! kill -0 "$MODELD_PID" 2>/dev/null; then
+      [ -n "$MODEL_STATE" ] || MODEL_STATE="error"
+      break
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  [ -n "$MODEL_STATE" ] || MODEL_STATE="timeout"
 fi
-OLLAMA_DETECTED=0
-if [ "$OLLAMA_PINNED" = "0" ] && [ "${CHEF_DETECT_HOST_OLLAMA:-1}" = "1" ]; then
+
+if [ "$MODEL_STATE" = "ready" ] && [ -r /run/chef/llama.url ] && [ -r /run/chef/llama.model ]; then
+  IFS= read -r LLAMA_URL < /run/chef/llama.url || true
+  IFS= read -r LLAMA_MODEL < /run/chef/llama.model || true
+  if [ -n "$LLAMA_URL" ] && [ -n "$LLAMA_MODEL" ]; then
+    export CHEF_LLAMA_URL="$LLAMA_URL"
+    export CHEF_LLAMA_MODEL="$LLAMA_MODEL"
+    export CHEF_LLAMA_KEY_FILE=/run/chef/llama.key
+    log "local model ready: name=$LLAMA_MODEL endpoint=$LLAMA_URL"
+  else
+    MODEL_STATE="error"
+  fi
+fi
+if [ "$MODEL_STATE" != "ready" ] || [ -z "${CHEF_LLAMA_URL:-}" ]; then
+  unset CHEF_LLAMA_URL CHEF_LLAMA_MODEL
+  log "local model unavailable (state=$MODEL_STATE); starting with offline planner"
+  if [ -f /run/chef/modeld.out ]; then
+    tail -n 3 /run/chef/modeld.out > /dev/console 2>/dev/null || true
+  fi
+fi
+
+# Optional external Ollama relay/endpoint only when explicitly configured.
+OLLAMA_URL="${CHEF_OLLAMA_URL:-$BOOT_OLLAMA_URL}"
+if [ -z "$OLLAMA_URL" ] && [ "$DETECT_HOST_OLLAMA" = "1" ]; then
   i=0
   while [ "$i" -lt 3 ]; do
     if python3 -c 'import sys,urllib.request; sys.exit(0 if urllib.request.urlopen("http://10.0.2.100:11434/api/tags", timeout=0.5).status == 200 else 1)' 2>/dev/null; then
-      export CHEF_OLLAMA_URL="http://10.0.2.100:11434"
-      OLLAMA_DETECTED=1
-      log "host Ollama relay detected at $CHEF_OLLAMA_URL"
+      OLLAMA_URL="http://10.0.2.100:11434"
       break
     fi
     sleep 0.3
     i=$((i + 1))
   done
 fi
-if [ "$OLLAMA_DETECTED" = "0" ]; then
-  if [ "$OLLAMA_PINNED" = "1" ]; then
-    log "using pinned Ollama endpoint $CHEF_OLLAMA_URL"
-  else
-    log "no host Ollama relay detected at 10.0.2.100:11434; using $CHEF_OLLAMA_URL (offline planner if unreachable)"
-  fi
-fi
-echo "$CHEF_OLLAMA_URL" > /run/chef/ollama.url 2>/dev/null || true
-chmod 600 /run/chef/ollama.url 2>/dev/null || true
-log "Ollama endpoint: $CHEF_OLLAMA_URL"
+case "$OLLAMA_URL" in
+  http://*|https://*)
+    export CHEF_OLLAMA_URL="${OLLAMA_URL%/}"
+    echo "$CHEF_OLLAMA_URL" > /run/chef/ollama.url 2>/dev/null || true
+    chmod 600 /run/chef/ollama.url 2>/dev/null || true
+    log "external Ollama endpoint configured: $CHEF_OLLAMA_URL"
+    ;;
+  "")
+    unset CHEF_OLLAMA_URL
+    log "external Ollama not configured"
+    ;;
+  *)
+    unset CHEF_OLLAMA_URL
+    log "ignoring invalid Ollama URL"
+    ;;
+esac
 
 /usr/local/bin/chef-agentd \
   --socket /run/chef/agent.sock \

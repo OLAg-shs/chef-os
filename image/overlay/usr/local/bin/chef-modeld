@@ -1,0 +1,408 @@
+#!/usr/bin/python3
+"""Supervise the embedded llama.cpp server on loopback for Chef OS."""
+
+import glob
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+RUN_DIR = os.environ.get("CHEF_RUN_DIR", "/run/chef")
+STATUS_PATH = os.path.join(RUN_DIR, "model.status.json")
+STATE_PATH = os.path.join(RUN_DIR, "model.state")
+URL_PATH = os.path.join(RUN_DIR, "llama.url")
+MODEL_PATH_FILE = os.path.join(RUN_DIR, "llama.model")
+KEY_FILE = os.environ.get("CHEF_LLAMA_KEY_FILE", os.path.join(RUN_DIR, "llama.key"))
+LOG_PATH = os.environ.get("CHEF_LLAMA_LOG", os.path.join(RUN_DIR, "llama.log"))
+LLAMA_SERVER = os.environ.get("CHEF_LLAMA_SERVER", "/usr/bin/llama-server")
+MOUNT_BASE = os.path.join(RUN_DIR, "model-disks")
+DISK_ROOTS = ("/usr/local/share/chef-models", "/opt/models")
+DEFAULT_MODEL = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+HOST = "127.0.0.1"
+FS_TYPES = ("ext4", "vfat", "exfat", "ntfs3")
+STORAGE_MODULES = (
+    "virtio_blk", "sd_mod", "usb-storage", "uas",
+    "ext4", "vfat", "exfat", "ntfs3", "nls_cp437", "nls_utf8", "nls_iso8859_1",
+)
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+STOP = False
+
+
+def _port():
+    try:
+        port = int(os.environ.get("CHEF_LLAMA_PORT", "11435"))
+        if 1024 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return 11435
+
+
+PORT = _port()
+
+
+def _env_int(name, default, low, high):
+    try:
+        value = int(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+# shortcut: fixed simple knobs for the 4 GB live image; expose as env/cmdline if larger hosts need tuning.
+THREADS = _env_int("CHEF_LLAMA_THREADS", 4, 1, 16)
+CTX_SIZE = _env_int("CHEF_LLAMA_CTX_SIZE", 2048, 512, 16384)
+START_TIMEOUT = _env_int("CHEF_MODEL_START_TIMEOUT", 150, 10, 600)
+
+
+def log(msg):
+    print(f"[chef-modeld] {msg}", flush=True)
+
+
+def atomic_write(path, text):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def state_text(state):
+    return state + "\n"
+
+
+def publish(state, model_path=None, pid=None, error=None):
+    url = f"http://{HOST}:{PORT}"
+    payload = {
+        "ok": state == "ready",
+        "state": state,
+        "ready": state == "ready",
+        "name": "llama-server",
+        "mode": "local",
+        "host": HOST,
+        "port": PORT,
+        "endpoint": url,
+        "pid": pid,
+        "model": os.path.basename(model_path) if model_path else None,
+        "model_path": model_path,
+        "updated_at": time.time(),
+    }
+    if error:
+        payload["error"] = str(error)[:500]
+    try:
+        atomic_write(STATUS_PATH, json.dumps(payload) + "\n")
+        atomic_write(STATE_PATH, state_text(state))
+        atomic_write(URL_PATH, url + "\n")
+        if model_path:
+            atomic_write(MODEL_PATH_FILE, os.path.basename(model_path) + "\n")
+    except OSError as exc:
+        log(f"status write failed: {exc}")
+
+
+def ensure_key():
+    env_key = os.environ.get("CHEF_LLAMA_API_KEY", "").strip()
+    key = ""
+    if env_key:
+        key = env_key[:256]
+    else:
+        try:
+            with open(KEY_FILE, "r", encoding="utf-8") as fh:
+                key = fh.read().strip()
+        except OSError:
+            pass
+    if not (32 <= len(key) <= 256) or any(ch.isspace() for ch in key):
+        key = secrets.token_hex(32)
+    atomic_write(KEY_FILE, key + "\n")
+    os.chmod(KEY_FILE, 0o600)
+    return key
+
+
+def _modprobe():
+    for mod in STORAGE_MODULES:
+        try:
+            subprocess.run(
+                ["modprobe", mod], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _is_mounted(path):
+    try:
+        return os.path.ismount(path)
+    except OSError:
+        return False
+
+
+def _mount_dev(dev, mountpoint):
+    os.makedirs(mountpoint, mode=0o700, exist_ok=True)
+    if _is_mounted(mountpoint):
+        return True
+    for fs in FS_TYPES:
+        try:
+            res = subprocess.run(
+                ["mount", "-t", fs, "-o", "ro,nosuid,nodev,noexec", dev, mountpoint],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=8, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and _is_mounted(mountpoint):
+            return True
+    return False
+
+
+def _unmount(mountpoint):
+    try:
+        subprocess.run(
+            ["umount", mountpoint], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _valid_model(root, path):
+    try:
+        real = os.path.realpath(path)
+        root_real = os.path.realpath(root)
+        return (
+            real.startswith(root_real + os.sep)
+            and os.path.isfile(real)
+            and os.path.getsize(real) > 0
+        )
+    except OSError:
+        return False
+
+
+def _scan_models(root, max_depth=4):
+    found = []
+    root = os.path.abspath(root)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= max_depth:
+            dirnames[:] = []
+        dirnames.sort()
+        for name in sorted(filenames):
+            if not name.lower().endswith(".gguf"):
+                continue
+            path = os.path.join(dirpath, name)
+            if _valid_model(root, path):
+                found.append(os.path.realpath(path))
+    return found
+
+
+def _ordered(models):
+    return sorted(set(models), key=lambda p: (os.path.basename(p) != DEFAULT_MODEL, p))
+
+
+def discover_model(mounts):
+    explicit = os.environ.get("CHEF_MODEL_PATH", "").strip()
+    if explicit:
+        if os.path.isdir(explicit):
+            cands = _ordered(_scan_models(explicit, max_depth=2))
+            if cands:
+                return cands[0], None
+        elif os.path.isfile(explicit) and os.path.getsize(explicit) > 0:
+            return explicit, None
+        log(f"explicit CHEF_MODEL_PATH is not a usable GGUF file: {explicit}")
+
+    os.makedirs(MOUNT_BASE, mode=0o700, exist_ok=True)
+    disk_models = []
+    disk_devices = []
+    for pat in ("/dev/vd*", "/dev/sd*"):
+        disk_devices.extend(sorted(glob.glob(pat)))
+    for dev in disk_devices:
+        if not os.path.exists(dev):
+            continue
+        name = os.path.basename(dev)
+        mp = os.path.join(MOUNT_BASE, name)
+        if _mount_dev(dev, mp):
+            if mp not in mounts:
+                mounts.append(mp)
+            disk_models.extend(_scan_models(mp))
+    disk_ordered = _ordered(disk_models)
+    if disk_ordered:
+        return disk_ordered[0], None
+
+    baked = []
+    for root in DISK_ROOTS:
+        if os.path.isdir(root):
+            baked.extend(_scan_models(root, max_depth=2))
+    baked_ordered = _ordered(baked)
+    if baked_ordered:
+        return baked_ordered[0], None
+    return None, "no GGUF model found on attached disks or baked model paths"
+
+
+def _healthy():
+    try:
+        with _OPENER.open(f"http://{HOST}:{PORT}/health", timeout=1) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return resp.status == 200 and data.get("status") == "ok"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _log_tail(limit=400):
+    try:
+        with open(LOG_PATH, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - limit))
+            return fh.read().decode("utf-8", "replace").strip().replace("\n", " | ")[-limit:]
+    except OSError:
+        return ""
+
+
+def launch(model_path):
+    ensure_key()
+    cmd = [
+        LLAMA_SERVER,
+        "--model", model_path,
+        "--host", HOST,
+        "--port", str(PORT),
+        "--ctx-size", str(CTX_SIZE),
+        "--threads", str(THREADS),
+        "--parallel", "1",
+        "--no-webui",
+        "--api-key-file", KEY_FILE,
+    ]
+    logf = open(LOG_PATH, "ab", buffering=0)
+    try:
+        # cwd /usr/lib lets ggml load its CPU backend plugin libggml-*.so.
+        proc = subprocess.Popen(
+            cmd, cwd="/usr/lib", env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root"},
+            stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, close_fds=True,
+        )
+    finally:
+        logf.close()
+    return proc
+
+
+def wait_ready(proc):
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline and not STOP:
+        rc = proc.poll()
+        if rc is not None:
+            return False, f"llama-server exited with code {rc}: {_log_tail()}"
+        if _healthy():
+            return True, None
+        time.sleep(0.25)
+    if STOP:
+        return False, "stopped"
+    return False, f"llama-server was not healthy after {START_TIMEOUT}s: {_log_tail()}"
+
+
+def stop_proc(proc):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _sleep(seconds):
+    end = time.monotonic() + seconds
+    while not STOP and time.monotonic() < end:
+        time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+
+def _on_signal(_sig, _frame):
+    global STOP
+    STOP = True
+
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+        os.chmod(RUN_DIR, 0o700)
+    except OSError:
+        pass
+
+    publish("starting")
+    _modprobe()
+    mounts = []
+    # Adopt mounts left by a previous supervisor crash in the same boot.
+    if os.path.isdir(MOUNT_BASE):
+        for name in sorted(os.listdir(MOUNT_BASE)):
+            mp = os.path.join(MOUNT_BASE, name)
+            if os.path.isdir(mp) and _is_mounted(mp):
+                mounts.append(mp)
+
+    model_path, err = discover_model(mounts)
+    if not model_path:
+        log(err)
+        publish("no-model", error=err)
+        for mp in mounts:
+            _unmount(mp)
+        return 0
+
+    log(f"model={model_path} endpoint=http://{HOST}:{PORT} threads={THREADS} ctx={CTX_SIZE}")
+    failures = 0
+    proc = None
+    try:
+        while not STOP:
+            publish("starting", model_path)
+            try:
+                proc = launch(model_path)
+            except OSError as exc:
+                err = f"failed to launch {LLAMA_SERVER}: {exc}"
+                proc = None
+            else:
+                log(f"started pid={proc.pid}")
+                ok, err = wait_ready(proc)
+                if ok and not STOP:
+                    failures = 0
+                    publish("ready", model_path, pid=proc.pid)
+                    log("ready")
+                    while proc.poll() is None and not STOP:
+                        time.sleep(0.5)
+                    if STOP:
+                        break
+                    err = f"llama-server exited with code {proc.returncode}: {_log_tail()}"
+                if STOP:
+                    break
+            failures += 1
+            publish("error", model_path, error=err)
+            log(f"error: {err}")
+            stop_proc(proc)
+            proc = None
+            backoff = min(30, 2 ** min(failures, 4))
+            _sleep(backoff)
+    finally:
+        stop_proc(proc)
+        for mp in reversed(mounts):
+            _unmount(mp)
+        if STOP:
+            publish("stopped", model_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

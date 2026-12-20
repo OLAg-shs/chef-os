@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Offline assert-based self-check for AgentEngine approvals, autopilot, continue, max_steps and policy."""
 
+import json
 import os
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from agentd import policy  # noqa: E402
 from agentd.agent import AgentEngine  # noqa: E402
-from agentd.backends import HeuristicBackend, OllamaBackend  # noqa: E402
+from agentd.backends import (  # noqa: E402
+    HeuristicBackend, LlamaServerBackend, OllamaBackend, _heuristic_file_request, build_backend,
+)
 from agentd.tools import AgentTools  # noqa: E402
 
 
@@ -164,6 +169,14 @@ def check_completion_gate():
     assert "does not exist" in task["result"], task["result"]
     assert not os.path.exists(path), path
 
+    write = {"thought": "write", "tool": "file_ops",
+             "args": {"action": "write", "path": path, "content": "hello"}}
+    eng, _ = real_engine_with([write, DONE])
+    task = eng.start_goal(f"Create a file at {path} containing hello and verify it")
+    assert task["status"] == "failed", task
+    assert "read back" in task["result"], task["result"]
+    os.unlink(path)
+
 
 def check_repeated_failure():
     bad = {"thought": "bad", "tool": "file_ops", "args": {"action": "frobnicate", "path": "/tmp/x"}}
@@ -205,6 +218,142 @@ def check_file_write_and_verify():
     assert open(path, encoding="utf-8").read() == "hello-chef"
     os.unlink(path)
 
+    req = _heuristic_file_request("create test.txt in /root/chef-workspace and verify it")
+    assert req and req[0] == "/root/chef-workspace/test.txt", req
+    baredir = tempfile.mkdtemp(prefix="chef-selfcheck-bare-")
+    eng, _ = heuristic_engine()
+    task = eng.start_goal(f"create bare.txt in {baredir} and verify it")
+    assert task["status"] == "completed", task
+    assert task["steps_count"] == 2, task["steps_count"]
+    barefile = os.path.join(baredir, "bare.txt")
+    assert os.path.exists(barefile), task
+    os.unlink(barefile)
+    os.rmdir(baredir)
+
+
+def check_backend_selection():
+    keys = ("CHEF_AGENT_BACKEND", "CHEF_LLAMA_URL", "CHEF_LLAMA_KEY_FILE", "CHEF_LLAMA_API_KEY",
+            "CHEF_OLLAMA_URL", "CHEF_OPENAI_BASE", "CHEF_MODEL_STATUS_FILE")
+    saved = {k: os.environ.get(k) for k in keys}
+    status_dir = tempfile.mkdtemp(prefix="chef-selfcheck-backend-")
+    status_path = os.path.join(status_dir, "model.status.json")
+    key_path = os.path.join(status_dir, "llama.key")
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ["CHEF_MODEL_STATUS_FILE"] = status_path
+        assert type(build_backend()) is HeuristicBackend
+        os.environ["CHEF_OLLAMA_URL"] = "http://10.0.2.100:11434"
+        assert type(build_backend()) is OllamaBackend
+        os.environ["CHEF_LLAMA_URL"] = "http://127.0.0.1:11435"
+        assert type(build_backend()) is LlamaServerBackend
+        os.environ["CHEF_AGENT_BACKEND"] = "heuristic"
+        assert type(build_backend()) is HeuristicBackend
+        os.environ["CHEF_AGENT_BACKEND"] = "openai"
+        os.environ["CHEF_OPENAI_BASE"] = "http://127.0.0.1:9"
+        assert type(build_backend()).__name__ == "OpenAIBackend"
+
+        remote = LlamaServerBackend(url="http://192.0.2.1:11435")
+        assert remote.key_file == "" and remote._key() == "", remote.key_file
+        with open(key_path, "w", encoding="utf-8") as fh:
+            fh.write("local-key\n")
+        local = LlamaServerBackend(url="http://127.0.0.1:11435", key_file=key_path)
+        assert local._key() == "local-key", local._key()
+        backend = LlamaServerBackend(url="http://127.0.0.1:11435", model="qwen-test")
+        with open(status_path, "w", encoding="utf-8") as fh:
+            json.dump({"endpoint": "http://127.0.0.1:11435", "state": "ready"}, fh)
+        d = backend.describe()
+        assert d["mode"] == "local" and d["ready"] is True and d["supervisor_state"] == "ready", d
+        with open(status_path, "w", encoding="utf-8") as fh:
+            json.dump({"endpoint": "http://127.0.0.1:11435", "state": "error", "error": "exited"}, fh)
+        d = backend.describe()
+        assert d["mode"] == "offline" and d["ready"] is False and d["supervisor_error"] == "exited", d
+    finally:
+        for k, value in saved.items():
+            if value is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = value
+        for p in (key_path, status_path, status_dir):
+            try:
+                os.unlink(p) if os.path.isfile(p) else os.rmdir(p)
+            except OSError:
+                pass
+
+
+def check_llama_backend():
+    seen = []
+    old_status = os.environ.get("CHEF_MODEL_STATUS_FILE")
+    status_dir = tempfile.mkdtemp(prefix="chef-selfcheck-llama-")
+    os.environ["CHEF_MODEL_STATUS_FILE"] = os.path.join(status_dir, "absent.json")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen.append((self.path, self.headers.get("Authorization"), payload))
+            if not payload.get("tools"):
+                message = {"role": "assistant", "content": "Hi from the local greeting model."}
+                finish = "stop"
+            elif len(seen) == 2:
+                message = {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function",
+                                    "function": {"name": "run_shell", "arguments": json.dumps({"cmd": "echo hi"})}}],
+                }
+                finish = "tool_calls"
+            else:
+                message = {"role": "assistant", "content": "Hello from the local model."}
+                finish = "stop"
+            body = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    proxy_keys = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
+    saved_proxy = {k: os.environ.get(k) for k in proxy_keys}
+    try:
+        for k in proxy_keys:
+            os.environ.pop(k, None)
+        os.environ["http_proxy"] = os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        backend = LlamaServerBackend(url=url, api_key="selfcheck-key")
+        greeting = backend.next_action("hi", [])
+        assert greeting.get("final") == "Hi from the local greeting model.", greeting
+        assert "tools" not in seen[0][2] and seen[0][2]["max_tokens"] == 24, seen[0][2]
+        first = backend.next_action("inspect echo", [])
+        assert first.get("tool") == "run_shell" and first["args"]["cmd"] == "echo hi", first
+        second = backend.next_action("inspect echo", [{"thought": "", "tool": "run_shell", "args": {"cmd": "echo hi"},
+                                                      "result": {"ok": True, "stdout": "hi"}}])
+        assert second.get("final") == "Hello from the local model.", second
+        assert backend.describe().get("mode") == "local", backend.describe()
+        assert len(seen) >= 3 and all(s[0] == "/v1/chat/completions" for s in seen), seen
+        assert all(s[1] == "Bearer selfcheck-key" for s in seen), seen
+        assert any(t.get("function", {}).get("name") == "file_ops" for t in seen[1][2].get("tools", [])), seen[1][2]
+    finally:
+        for k, value in saved_proxy.items():
+            if value is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = value
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        if old_status is None:
+            os.environ.pop("CHEF_MODEL_STATUS_FILE", None)
+        else:
+            os.environ["CHEF_MODEL_STATUS_FILE"] = old_status
+        os.rmdir(status_dir)
+    assert backend.describe().get("mode") == "local"
+
 
 def check_honest_offline_planner():
     eng, _ = heuristic_engine()
@@ -234,5 +383,7 @@ if __name__ == "__main__":
     check_completion_gate()
     check_repeated_failure()
     check_file_write_and_verify()
+    check_backend_selection()
+    check_llama_backend()
     check_honest_offline_planner()
-    print("[selfcheck] agent policy/approval/autopilot/continue/max_steps/completion/file/fallback checks passed")
+    print("[selfcheck] agent policy/approval/autopilot/continue/max_steps/completion/file/backend/fallback checks passed")

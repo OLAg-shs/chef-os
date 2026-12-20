@@ -18,7 +18,7 @@ def main(argv=None):
     p.add_argument("--announce", default=os.environ.get("CHEF_AGENT_ANNOUNCE", ""),
                    help="append CHEF_AGENT_HTTP_TOKEN=... line here (e.g. /dev/console for serial verify)")
     p.add_argument("--backend", default=os.environ.get("CHEF_AGENT_BACKEND", "auto"),
-                   help="auto|heuristic|ollama|openai (env CHEF_OLLAMA_URL, CHEF_MODEL, CHEF_OPENAI_BASE also apply)")
+                   help="auto|heuristic|llama|ollama|openai (env CHEF_LLAMA_URL, CHEF_OLLAMA_URL, CHEF_OPENAI_BASE also apply)")
     args = p.parse_args(argv)
     os.environ["CHEF_AGENT_BACKEND"] = args.backend
     return run_daemon(args)

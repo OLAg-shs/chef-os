@@ -156,6 +156,8 @@ class ChefUI:
 
         chips = tk.Frame(top, bg=BG_DEEP)
         chips.pack(side="right", padx=8, pady=16)
+        self.model_chip = self._label(chips, "● MODEL …", fg=MUTED, bg=PANEL, font=(MONO, 8))
+        self.model_chip.pack(side="left", padx=3)
         self.kernel_chip = self._label(chips, "Linux …", fg=CYAN, bg=PANEL, font=(MONO, 8))
         self.kernel_chip.pack(side="left", padx=3)
         self.root_chip = self._label(chips, "root …", fg=GREEN, bg=PANEL, font=(MONO, 8))
@@ -435,8 +437,23 @@ class ChefUI:
         self.root_chip.configure(text=f"root uid {uid}")
         self.side_root.configure(text=f"● {self._health.get('user', 'root')} session · uid {uid}\n"
                                       f"Linux {kernel} {arch}")
+        self._apply_backend(self._health.get("backend") or {})
         self.auto_hint.configure(text="confirm actions auto-approved" if self._autopilot
                                  else "confirm actions need approval")
+
+    def _apply_backend(self, backend):
+        mode = str((backend or {}).get("mode") or "offline").lower()
+        error = bool((backend or {}).get("last_error"))
+        if mode == "local" and backend.get("ready", True) and not error:
+            text, fg = "● MODEL READY", GREEN
+        elif mode in ("external", "relay") and backend.get("ready", True) and not error:
+            text, fg = "● EXTERNAL RELAY", YELLOW
+        else:
+            text, fg = "● OFFLINE RULES", ORANGE
+        try:
+            self.model_chip.configure(text=text, fg=fg)
+        except tk.TclError:
+            pass
 
     def _apply_autopilot(self, enabled):
         self._autopilot = bool(enabled)
@@ -470,6 +487,7 @@ class ChefUI:
             if bool(state.get("autopilot")) != self._autopilot:
                 self._apply_autopilot(bool(state.get("autopilot")))
         backend = state.get("backend") or {}
+        self._apply_backend(backend)
         self.task_head_right.configure(
             text=f"{backend.get('name', 'auto')}:{backend.get('model') or 'auto'}")
 

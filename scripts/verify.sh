@@ -48,7 +48,7 @@ export QEMU_HTTP_PORT="$PORT"
 export CHEF_AGENT_PORT="$PORT"
 export QEMU_SERIAL_LOG="$SERIAL_LOG"
 export QEMU_ACCEL="${QEMU_ACCEL:-tcg}"
-# Keep verification deterministic/offline: use the heuristic planner, not host Ollama.
+# Keep verification deterministic/offline: use the embedded local model, not host Ollama.
 export QEMU_HOST_OLLAMA=0
 
 log "booting QEMU (TCG unless KVM available) on HTTP port $PORT"
@@ -85,7 +85,16 @@ assert h.get("uid") == 0, f"agent not root: uid={h.get('uid')}"
 assert str(h.get("kernel", "")).strip(), f"missing live kernel release: {h}"
 assert h.get("autopilot") is False, "autopilot must default off"
 assert int(h.get("max_steps", 0)) >= 20, h.get("max_steps")
-print(f"[verify] root uid=0 kernel={h.get('kernel')} arch={h.get('arch')} max_steps={h.get('max_steps')}")
+b = h.get("backend") or {}
+assert b.get("name") == "llama-server", f"embedded llama backend not active: {b}"
+assert b.get("mode") == "local", f"backend is not local: {b}"
+assert b.get("ready") is True, f"local model not ready: {b}"
+assert b.get("supervisor_state") == "ready", f"model supervisor not ready: {b}"
+assert "127.0.0.1:11435" in (b.get("endpoint") or ""), f"model not on loopback endpoint: {b}"
+assert (b.get("model") or "").endswith(".gguf"), f"baked model name missing: {b}"
+assert not b.get("last_error") and not b.get("supervisor_error"), f"model error present: {b}"
+print(f"[verify] root uid=0 kernel={h.get('kernel')} arch={h.get('arch')} "
+      f"model={b.get('model')} mode={b.get('mode')}")
 EOF
 PASS=$((PASS + 1))
 
@@ -146,6 +155,52 @@ sleep 2
 if ! bash "$CTL" --serial "$SERIAL_LOG" tool run_shell '{"cmd":"grep -q CHEFOS_KEY_INPUT_OK /root/chef-workspace/input_check.txt"}' >/dev/null; then
   fail "typed command did not execute in focused terminal"
 fi
+PASS=$((PASS + 1))
+
+log "verifying embedded local model (hi) and explicit test.txt goal"
+bash "$CTL" --serial "$SERIAL_LOG" goal "hi" --wait 60 --timeout 300 >"$OUT_DIR/goal-hi.json" \
+  || fail "local-model greeting goal failed"
+python3 - "$OUT_DIR/goal-hi.json" <<'PY' || fail "local-model greeting assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t
+assert t.get("steps_count", 0) == 0, t.get("steps_count")
+assert not t.get("backend_error"), t
+res = (t.get("result") or "").strip()
+assert res and "Offline" not in res, t.get("result")
+print(f"[verify] local model replied: {res[:100]}")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"list","path":"/root/chef-workspace"}' >"$OUT_DIR/goal-list-pre.json" \
+  || fail "workspace list tool failed"
+bash "$CTL" --serial "$SERIAL_LOG" goal "create test.txt in /root/chef-workspace and verify it" --wait 30 >"$OUT_DIR/goal-test-txt.json" \
+  || fail "explicit test.txt goal did not complete"
+python3 - "$OUT_DIR/goal-test-txt.json" <<'PY' || fail "explicit test.txt goal assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed", t
+assert not t.get("backend_error"), t
+assert t.get("steps_count", 0) >= 2, t.get("steps_count")
+res = t.get("result") or ""
+assert "/root/chef-workspace/test.txt" in res, res
+steps = t.get("steps") or []
+assert any((s.get("args") or {}).get("path") == "/root/chef-workspace/test.txt"
+           and (s.get("args") or {}).get("action") == "read"
+           and (s.get("result") or {}).get("ok") for s in steps), steps
+print(f"[verify] test.txt goal completed in {t.get('steps_count')} steps")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" tool file_ops '{"action":"read","path":"/root/chef-workspace/test.txt"}' >"$OUT_DIR/test-txt-check.json" \
+  || fail "agent-created test.txt missing"
+python3 - "$OUT_DIR/test-txt-check.json" "$OUT_DIR/goal-list-pre.json" <<'PY' || fail "test.txt readback assertion failed"
+import json, sys
+r = json.load(open(sys.argv[1])).get("result") or {}
+assert r.get("ok"), r
+assert r.get("path") == "/root/chef-workspace/test.txt", r
+assert (r.get("content") or "").strip(), r
+before = json.load(open(sys.argv[2])).get("result") or {}
+names = {e.get("name") for e in (before.get("entries") or [])}
+assert "agent-created.txt" not in names, sorted(names)
+print(f"[verify] /root/chef-workspace/test.txt exists ({len(r.get('content') or '')} bytes)")
+PY
 PASS=$((PASS + 1))
 
 log "running test goals and asserting completion"

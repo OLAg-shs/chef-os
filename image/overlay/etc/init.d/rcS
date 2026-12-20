@@ -25,6 +25,12 @@ for m in drm drm_kms_helper bochs vmwgfx vboxvideo virtio-gpu simpledrm \
   $BUSYBOX modprobe "$m" >/dev/null 2>&1 || true
 done
 
+# Storage + filesystem modules for attached GGUF model disks and USB media.
+for m in virtio_blk sd_mod usb-storage uas ext4 vfat fat exfat ntfs3 \
+         nls_cp437 nls_utf8 nls_iso8859_1; do
+  $BUSYBOX modprobe "$m" >/dev/null 2>&1 || true
+done
+
 # Networking: loopback + DHCP on the first non-loopback interface.
 $BUSYBOX ifconfig lo 127.0.0.1 up 2>/dev/null || true
 IFACE=""
