@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chef AI
+Comment=Ask the local Chef OS assistant anything
+Exec=/usr/local/bin/chef-ui --focus
+Icon=chef-ai
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=false

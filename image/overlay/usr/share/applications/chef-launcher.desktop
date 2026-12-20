@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chef Launcher
+Comment=Search apps and run commands with rofi
+Exec=/usr/bin/rofi -show drun
+Icon=system-search
+Terminal=false
+Categories=Utility;
+StartupNotify=false

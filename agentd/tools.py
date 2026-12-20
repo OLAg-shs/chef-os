@@ -288,7 +288,8 @@ class AgentTools:
     def file_ops(self, args):
         args = args or {}
         action = str(args.get("action", "read")).strip().lower()
-        action = {"create": "write", "save": "write"}.get(action, action)
+        action = {"create": "write", "save": "write", "open": "read", "view": "read",
+                  "cat": "read", "show": "read"}.get(action, action)
         path = self._resolve_path(args.get("path", self.workspace))
         if action in ("read", "list", "search") and policy.is_credential_path(path):
             return {"ok": False, "error": "blocked by policy: credential path access"}

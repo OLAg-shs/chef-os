@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/3.4/menu">
   <menu id="root-menu" label="Chef OS">
-    <item label="Chef Command Center">
-      <action name="Execute"><command>/usr/local/bin/chef-ui</command></action>
+    <item label="Chef AI">
+      <action name="Execute"><command>/usr/local/bin/chef-ui --focus</command></action>
     </item>
-    <item label="Terminal">
-      <action name="Execute"><command>xterm -bg '#0a0e17' -fg '#e8eefc' -fa 'DejaVu Sans Mono' -fs 10</command></action>
+    <item label="Chef Command Center">
+      <action name="Execute"><command>/usr/local/bin/chef-ui --center</command></action>
+    </item>
+    <item label="App Launcher">
+      <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
+    </item>
+    <item label="Chef Terminal">
+      <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
     </item>
     <item label="Capture Screen">
       <action name="Execute"><command>scrot /run/chef/artifacts/manual-$(date +%s).png</command></action>

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -16,26 +17,28 @@ import tkinter as tk
 BASE_URL = os.environ.get("CHEF_AGENT_URL", "http://127.0.0.1:8787").rstrip("/")
 TOKEN_FILE = os.environ.get("CHEF_AGENT_TOKEN_FILE", "/run/chef/agent.token")
 
-# Tokyo-night inspired palette
-BG = "#0a0e17"
-BG_DEEP = "#070a11"
-PANEL = "#121827"
-PANEL_2 = "#182135"
-PANEL_3 = "#1f2b43"
-BORDER = "#27344f"
-BORDER_HI = "#3b4d73"
-FG = "#e8eefc"
-MUTED = "#8493b0"
-DIM = "#5c6b88"
-ACCENT = "#7aa2f7"
-CYAN = "#2dd4bf"
-PURPLE = "#bb9af7"
-GREEN = "#9ece6a"
-YELLOW = "#e0af68"
-ORANGE = "#ff9e64"
-RED = "#f7768e"
+# Chef OS nebula / purple-glass palette
+BG = "#0b0616"
+BG_DEEP = "#070310"
+PANEL = "#140c26"
+PANEL_2 = "#1c1133"
+PANEL_3 = "#2a194a"
+BORDER = "#33224f"
+BORDER_HI = "#7c3aed"
+FG = "#f3efff"
+MUTED = "#a78bfa"
+DIM = "#77659e"
+ACCENT = "#c084fc"
+CYAN = "#67e8f9"
+PURPLE = "#f0abfc"
+GREEN = "#86efac"
+YELLOW = "#fde68a"
+ORANGE = "#fdba74"
+RED = "#fb7185"
+PINK = "#f472b6"
 FONT = "DejaVu Sans"
-MONO = "DejaVu Sans Mono"
+MONO = "JetBrainsMono Nerd Font"
+PLACEHOLDER = "Ask anything, or tell me what to do…"
 
 BUILD_GOAL = (
     "Continue building Chef OS: inspect kernel, memory and disk, write the next OS build plan "
@@ -69,9 +72,12 @@ class ChefUI:
 
         root.title("Chef OS · Command Center")
         root.configure(bg=BG)
-        root.geometry("1220x720+24+18")
-        root.minsize(1040, 640)
+        root.geometry("1220x704+30+62")
+        root.minsize(1040, 620)
         root.protocol("WM_DELETE_WINDOW", self._close)
+        self._dock_ids = _find_dock_windows()
+        for wid in self._dock_ids:
+            _xdo("windowunmap", wid)
 
         self._build()
         self._tick()
@@ -144,7 +150,7 @@ class ChefUI:
         brand = tk.Frame(top, bg=BG_DEEP)
         brand.pack(side="left", pady=10)
         self._label(brand, "CHEF OS", fg=FG, bg=BG_DEEP, font=(FONT, 14, "bold")).pack(anchor="w")
-        self._label(brand, "Agentic Linux · Command Center", fg=MUTED, bg=BG_DEEP,
+        self._label(brand, "Agentic Linux · Nebula Glass", fg=MUTED, bg=BG_DEEP,
                     font=(FONT, 8)).pack(anchor="w")
 
         self.clock_lbl = self._label(top, time.strftime("%H:%M"), fg=FG, bg=BG_DEEP,
@@ -698,8 +704,8 @@ class ChefUI:
     def _open_terminal(self):
         try:
             subprocess.Popen(
-                ["xterm", "-bg", "#0a0e17", "-fg", "#e8eefc", "-fa", "DejaVu Sans Mono",
-                 "-fs", "10", "-title", "Chef Terminal"],
+                ["xterm", "-title", "Chef Terminal", "-bg", "#0d0818", "-fg", "#ede9fe",
+                 "-fa", "JetBrainsMono Nerd Font", "-fs", "10", "-b", "8", "-bw", "1"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             self._log("opened terminal window", "muted")
@@ -708,15 +714,395 @@ class ChefUI:
 
     def _close(self):
         self.running = False
+        for wid in getattr(self, "_dock_ids", []):
+            _xdo("windowmap", wid)
+            _xdo("windowraise", wid)
+            _xdo("windowfocus", wid)
         try:
             self.root.destroy()
         except tk.TclError:
             pass
 
 
+def _api_json(method, path, body=None, timeout=10):
+    headers = {}
+    token = read_token()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(BASE_URL + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return json.loads(exc.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            raise RuntimeError(f"HTTP {exc.code}")
+
+
+class ChefDock:
+    """Floating purple-glass AI omnibar that sits above the desktop."""
+
+    WIDTH = 760
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Chef OS · AI")
+        self.root.overrideredirect(True)
+        self.root.configure(bg="#b388ff")
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-alpha", 0.96)
+        except tk.TclError:
+            pass
+        self.q = queue.Queue()
+        self.running = True
+        self.busy = False
+        self._placeholder = False
+        self._build()
+        self._layout()
+        self._show_placeholder()
+        self._start_health()
+        self._drain()
+        self.root.after(350, self._focus_entry)
+
+    def _label(self, parent, text="", fg=MUTED, bg="#120a22", font=(MONO, 9), **kw):
+        return tk.Label(parent, text=text, fg=fg, bg=bg, font=font, **kw)
+
+    def _button(self, parent, text, command, bg=PANEL_2, fg=FG, hover=PANEL_3,
+                font=(MONO, 8, "bold"), padx=10, pady=5):
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                      activebackground=hover, activeforeground=FG, relief="flat", bd=0,
+                      font=font, padx=padx, pady=pady, highlightthickness=0,
+                      cursor="hand2", takefocus=0)
+        return b
+
+    def _build(self):
+        shell = tk.Frame(self.root, bg="#b388ff")
+        shell.pack(fill="both", expand=True)
+        inner = tk.Frame(shell, bg="#120a22")
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self.inner = inner
+
+        row = tk.Frame(inner, bg="#120a22", height=56)
+        row.pack(fill="x")
+        row.pack_propagate(False)
+
+        orb = tk.Canvas(row, width=38, height=38, bg="#120a22", highlightthickness=0, bd=0)
+        orb.pack(side="left", padx=(12, 8), pady=9)
+        orb.create_oval(2, 2, 36, 36, fill="#24103f", outline="#c084fc", width=1)
+        orb.create_oval(7, 7, 31, 31, fill="#5b21b6", outline="#a855f7")
+        orb.create_oval(11, 11, 27, 27, fill="#7c3aed", outline="")
+        orb.create_text(19, 19, text="✦", fill="#ffffff", font=(MONO, 13, "bold"))
+        orb.bind("<Button-1>", lambda _e: self._open_center())
+
+        brand = tk.Frame(row, bg="#120a22")
+        brand.pack(side="left", padx=(0, 10))
+        self._label(brand, "CHEF AI", fg="#f5d0fe", bg="#120a22",
+                    font=(MONO, 10, "bold")).pack(anchor="w")
+        self._label(brand, "local · root", fg=DIM, bg="#120a22",
+                    font=(MONO, 7)).pack(anchor="w")
+
+        tk.Frame(row, bg="#3b2760", width=1, height=26).pack(side="left", padx=(0, 10), pady=15)
+
+        self.entry = tk.Entry(row, bg="#120a22", fg="#f3efff", insertbackground="#f472b6",
+                              relief="flat", bd=0, highlightthickness=0, font=(MONO, 10),
+                              selectbackground="#6d28d9", selectforeground="#ffffff")
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8), pady=13)
+        self.entry.bind("<Return>", lambda _e: self._submit())
+        self.entry.bind("<KP_Enter>", lambda _e: self._submit())
+        self.entry.bind("<KeyPress>", self._on_key, add="+")
+        self.entry.bind("<Button-1>", self._on_click, add="+")
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self.root.bind("<Button-1>", lambda _e: self.entry.focus_set(), add="+")
+
+        self.dot = self._label(row, "●", fg=YELLOW, bg="#120a22", font=(MONO, 9))
+        self.dot.pack(side="left", padx=(0, 4))
+        self.mode_lbl = self._label(row, "connecting", fg=DIM, bg="#120a22", font=(MONO, 8))
+        self.mode_lbl.pack(side="left", padx=(0, 8))
+
+        self.center_btn = self._button(row, "Center", self._open_center, bg="#1c1133",
+                                       fg="#d8c8ff", hover="#2a194a", padx=9, pady=5)
+        self.center_btn.pack(side="right", padx=(4, 10), pady=12)
+        self.send_btn = self._button(row, "Send →", self._submit, bg="#7c3aed",
+                                     fg="#ffffff", hover="#9333ea", padx=12, pady=5)
+        self.send_btn.pack(side="right", padx=(0, 4), pady=12)
+
+        self.panel = tk.Frame(inner, bg="#0e071b")
+        tk.Frame(self.panel, bg="#2a194a", height=1).pack(fill="x")
+        head = tk.Frame(self.panel, bg="#0e071b")
+        head.pack(fill="x", padx=14, pady=(9, 2))
+        self.resp_status = self._label(head, "THINKING", fg=ACCENT, bg="#0e071b",
+                                       font=(MONO, 8, "bold"))
+        self.resp_status.pack(side="left")
+        self.resp_meta = self._label(head, "", fg=DIM, bg="#0e071b", font=(MONO, 8))
+        self.resp_meta.pack(side="left", padx=(8, 0))
+        closer = self._label(head, "✕", fg=DIM, bg="#0e071b", font=(MONO, 9), cursor="hand2")
+        closer.pack(side="right")
+        closer.bind("<Button-1>", lambda _e: self._collapse())
+
+        body = tk.Frame(self.panel, bg="#0e071b")
+        body.pack(fill="both", expand=True, padx=(12, 6), pady=(4, 2))
+        self.resp_txt = tk.Text(body, height=6, bg="#0e071b", fg="#ede9fe", insertbackground=FG,
+                                font=(MONO, 9), wrap="word", relief="flat", bd=0,
+                                highlightthickness=0, padx=4, pady=2, spacing1=1, spacing3=2,
+                                selectbackground="#6d28d9", selectforeground="#ffffff")
+        self.resp_txt.pack(side="left", fill="both", expand=True)
+        scroll = tk.Scrollbar(body, command=self.resp_txt.yview, orient="vertical", width=8,
+                              bg="#1c1133", troughcolor="#0e071b", activebackground="#7c3aed",
+                              relief="flat", bd=0, highlightthickness=0)
+        scroll.pack(side="right", fill="y")
+        self.resp_txt.configure(yscrollcommand=scroll.set, state="disabled")
+
+        foot = tk.Frame(self.panel, bg="#0e071b")
+        foot.pack(fill="x", padx=14, pady=(0, 9))
+        self.resp_foot = self._label(foot, "", fg=DIM, bg="#0e071b", font=(MONO, 7))
+        self.resp_foot.pack(side="left")
+        self._button(foot, "Open Command Center →", self._open_center, bg="#1c1133",
+                     fg="#d8c8ff", hover="#2a194a", font=(MONO, 7, "bold"),
+                     padx=8, pady=3).pack(side="right")
+
+    # ---------- placeholder / focus ----------
+    def _show_placeholder(self):
+        if not self.entry.get():
+            self.entry.insert(0, PLACEHOLDER)
+            self.entry.configure(fg=MUTED)
+            self._placeholder = True
+
+    def _clear_placeholder(self):
+        if self._placeholder:
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=FG)
+            self._placeholder = False
+
+    def _on_key(self, _event):
+        if self._placeholder:
+            self._clear_placeholder()
+
+    def _on_click(self, _event):
+        if self._placeholder:
+            self._clear_placeholder()
+
+    def _on_focus_out(self, _event):
+        self.root.after(80, self._maybe_placeholder)
+
+    def _maybe_placeholder(self):
+        try:
+            if not self.entry.get().strip():
+                self.entry.delete(0, "end")
+                self._show_placeholder()
+        except tk.TclError:
+            pass
+
+    def _focus_entry(self):
+        try:
+            self.root.lift()
+            self.root.focus_force()
+            self.entry.focus_set()
+        except tk.TclError:
+            pass
+
+    # ---------- layout ----------
+    def _layout(self):
+        self.root.update_idletasks()
+        w = self.WIDTH
+        h = max(58, self.root.winfo_reqheight())
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(8, sh - h - 24)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _show_panel(self):
+        if not self.panel.winfo_ismapped():
+            self.panel.pack(fill="x")
+        self._layout()
+
+    def _collapse(self):
+        if self.panel.winfo_ismapped():
+            self.panel.pack_forget()
+            self._layout()
+
+    # ---------- actions ----------
+    def _submit(self):
+        if self.busy:
+            return
+        goal = self.entry.get().strip()
+        if not goal or self._placeholder or goal == PLACEHOLDER:
+            return
+        self.busy = True
+        self.send_btn.configure(text="…", state="disabled")
+        self._set_panel("THINKING", "local model", "Working on it…", ACCENT, "0 steps")
+        self._show_panel()
+        threading.Thread(target=self._goal_worker, args=(goal,), daemon=True).start()
+
+    def _goal_worker(self, goal):
+        try:
+            data = _api_json("POST", "/goal", {"goal": goal}, timeout=300)
+            self.q.put(("result", data))
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("result", {"ok": False, "error": str(exc)}))
+
+    def _set_panel(self, status, meta, text, color, foot=""):
+        self.resp_status.configure(text=status, fg=color)
+        self.resp_meta.configure(text=meta)
+        self.resp_foot.configure(text=foot)
+        self.resp_txt.configure(state="normal")
+        self.resp_txt.delete("1.0", "end")
+        self.resp_txt.insert("1.0", text)
+        self.resp_txt.configure(state="disabled")
+
+    def _show_result(self, data):
+        self.busy = False
+        self.send_btn.configure(text="Send →", state="normal")
+        task = (data.get("task") or {}) if isinstance(data, dict) else {}
+        if not task:
+            err = (data or {}).get("error") or "request failed"
+            self._set_panel("FAILED", "agent", str(err), RED, "no task")
+            self._show_panel()
+            return
+        status = str(task.get("status") or "failed")
+        result = str(task.get("result") or "").strip()
+        steps = task.get("steps") or []
+        tools = []
+        for st in steps[-4:]:
+            name = str(st.get("tool") or "?")
+            ok = bool((st.get("result") or {}).get("ok"))
+            tools.append(name + ("" if ok else " ✗"))
+        meta = f"{len(steps)} step" + ("" if len(steps) == 1 else "s")
+        if tools:
+            meta += " · " + ", ".join(tools)
+        if status == "completed":
+            label, color = "DONE", GREEN
+        elif status == "awaiting_approval":
+            label, color = "APPROVAL NEEDED", YELLOW
+            if not result:
+                result = "This action needs your approval. Open Command Center to approve or reject it."
+        elif status == "blocked":
+            label, color = "BLOCKED", RED
+        elif status == "stopped":
+            label, color = "STOPPED", ORANGE
+        else:
+            label, color = status.upper(), RED
+        if not result:
+            result = "(no output)"
+        self._set_panel(label, meta, result[:4000], color, meta)
+        self._show_panel()
+        self.entry.delete(0, "end")
+        self._placeholder = False
+        self._show_placeholder()
+        self._focus_entry()
+
+    def _open_center(self):
+        cmd = (["/usr/local/bin/chef-ui", "--center"]
+               if os.path.exists("/usr/local/bin/chef-ui")
+               else [sys.executable, os.path.abspath(__file__), "--center"])
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- health / queue ----------
+    def _apply_health(self, info):
+        ok = bool(info.get("ok"))
+        mode = str(info.get("mode") or "offline")
+        if ok and mode == "local":
+            self.dot.configure(fg=GREEN)
+            self.mode_lbl.configure(text="local", fg=MUTED)
+        elif ok:
+            self.dot.configure(fg=YELLOW)
+            self.mode_lbl.configure(text=mode, fg=MUTED)
+        else:
+            self.dot.configure(fg=RED)
+            self.mode_lbl.configure(text="offline", fg=RED)
+
+    def _start_health(self):
+        def worker():
+            while self.running:
+                try:
+                    h = _api_json("GET", "/health", timeout=2)
+                    b = h.get("backend") or {}
+                    self.q.put(("health", {
+                        "ok": bool(h.get("ok")),
+                        "mode": b.get("mode") or "offline",
+                    }))
+                except Exception:  # noqa: BLE001
+                    self.q.put(("health", {"ok": False}))
+                for _ in range(30):
+                    if not self.running:
+                        break
+                    time.sleep(0.2)
+        threading.Thread(target=worker, name="chef-dock-health", daemon=True).start()
+
+    def _drain(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "result":
+                    self._show_result(payload)
+                elif kind == "health":
+                    self._apply_health(payload)
+        except queue.Empty:
+            pass
+        if self.running:
+            try:
+                self.root.after(120, self._drain)
+            except tk.TclError:
+                pass
+
+
+def _xdo(*args):
+    try:
+        subprocess.run(["xdotool", *[str(a) for a in args]], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _find_dock_windows():
+    try:
+        return subprocess.run(["xdotool", "search", "--class", "ChefAI"], capture_output=True,
+                              text=True, timeout=2).stdout.split()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _focus_dock():
+    for query in (["search", "--name", "Chef OS · AI"], ["search", "--name", "Chef OS"]):
+        try:
+            out = subprocess.run(["xdotool", *query], capture_output=True, text=True,
+                                 timeout=3).stdout.split()
+        except Exception:  # noqa: BLE001
+            out = []
+        if out:
+            subprocess.run(["xdotool", "windowraise", out[0]], check=False)
+            subprocess.run(["xdotool", "windowfocus", out[0]], check=False)
+            return 0
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 def main():
-    root = tk.Tk()
-    ChefUI(root)
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "--focus":
+        return _focus_dock()
+    if mode == "--center":
+        root = tk.Tk(className="ChefCenter")
+        ChefUI(root)
+        root.mainloop()
+        return 0
+    root = tk.Tk(className="ChefAI")
+    ChefDock(root)
     root.mainloop()
     return 0
 

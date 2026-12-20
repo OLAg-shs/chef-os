@@ -9,9 +9,9 @@ ISO_PATH="$DIST_DIR/chef-os.iso"
 ROOTFS="$BUILD_DIR/rootfs"
 ISO_ROOT="$BUILD_DIR/iso_root"
 TOOLS_DIR="${CHEF_TOOLS:-$HOME/tools}"
-MODEL_NAME="qwen2.5-0.5b-instruct-q4_k_m.gguf"
-MODEL_URL="${CHEF_MODEL_URL:-https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/$MODEL_NAME}"
-MODEL_SHA256="${CHEF_MODEL_SHA256:-74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db}"
+MODEL_NAME="qwen2.5-1.5b-instruct-q4_k_m.gguf"
+MODEL_URL="${CHEF_MODEL_URL:-https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/$MODEL_NAME}"
+MODEL_SHA256="${CHEF_MODEL_SHA256:-6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e}"
 MODEL_CACHE="$BUILD_DIR/cache/models/$MODEL_NAME"
 BAKE_MODEL="${CHEF_BAKE_MODEL:-1}"
 
@@ -62,7 +62,11 @@ KVER="$(ls "$ROOTFS/lib/modules" | head -1)"
 echo "[iso] overlay session + agent + UI (kernel $KVER)"
 cp -a "$ROOT_DIR/image/overlay/." "$ROOTFS/"
 mkdir -p "$ROOTFS/usr/share/backgrounds"
-python3 "$ROOT_DIR/scripts/make_wallpaper.py" "$ROOTFS/usr/share/backgrounds/chef-os.png"
+if [ -f "$ROOT_DIR/image/chef-wallpaper.png" ]; then
+  cp "$ROOT_DIR/image/chef-wallpaper.png" "$ROOTFS/usr/share/backgrounds/chef-os.png"
+else
+  python3 "$ROOT_DIR/scripts/make_wallpaper.py" "$ROOTFS/usr/share/backgrounds/chef-os.png"
+fi
 
 rm -rf "$ROOTFS/usr/local/lib/chef-agent" "$ROOTFS/usr/local/lib/chef-os"
 mkdir -p "$ROOTFS/usr/local/lib/chef-agent/agentd" "$ROOTFS/usr/local/lib/chef-os"

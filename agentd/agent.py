@@ -25,6 +25,13 @@ CREATE_FILE_RE = re.compile(
 )
 VERIFY_WORDS = re.compile(r"\b(verify|read it back|read back|check it|confirm)\b", re.I)
 READ_COMMAND_RE = re.compile(r"\b(cat|head|tail|wc|grep|stat)\b")
+CREATIVE_GOAL_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:write|make|create|compose|give|tell)\s+(?:me\s+)?(?:a|an|some|the)?\s*"
+    r"(?:short\s+|funny\s+|silly\s+|nice\s+|quick\s+)?"
+    r"(?:poem|haiku|joke|story|essay|song|limerick|riddle|paragraph|sentence|summary|example|"
+    r"list|recipe|caption|email|letter|function|script|code|program|sql|regex|prompt|plan)\b",
+    re.I,
+)
 
 
 def _config_int(name, default, low=1, high=100):
@@ -75,6 +82,7 @@ class AgentEngine:
         self._event_seq = 0
         self._lock = threading.RLock()
         self._db_lock = threading.Lock()
+        self._conversation = []
         self.autopilot = False
         self.started_at = time.time()
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
@@ -327,6 +335,8 @@ class AgentEngine:
             task["status"] = status
             task["result"] = result
             task["updated_at"] = time.time()
+            self._conversation.append((str(task.get("goal", ""))[:300], str(result or "")[:800]))
+            del self._conversation[:-6]
         self._db_task_status(task)
         self._emit("task_finished", {"status": status, "result": result}, task["id"])
 
@@ -368,7 +378,7 @@ class AgentEngine:
         if steps and not rejected and len(failed) == len(steps):
             detail = next((r.get("error") or r.get("stderr") or r.get("stdout") or "unknown error" for r in failed), "")
             return f"No action succeeded; nothing was completed. Last error: {str(detail)[:300]}"
-        if not steps and ACTION_WORDS.search(task.get("goal", "")):
+        if not steps and ACTION_WORDS.search(task.get("goal", "")) and not CREATIVE_GOAL_RE.match(task.get("goal", "")):
             return "The model returned a final answer without running any tools; nothing was executed."
         paths = _create_file_paths(task.get("goal", ""))
         for path in paths:
@@ -422,7 +432,11 @@ class AgentEngine:
                         message = f"Offline fallback used because the model backend failed ({task['backend_error']}). {message}"[:4000]
                     self._finalize(task, status, message)
                     return
-                decision = self.backend.next_action(task["goal"], list(task["history"]), TOOL_SCHEMAS)
+                with self._lock:
+                    conversation = list(self._conversation)
+                decision = self.backend.next_action(
+                    task["goal"], list(task["history"]), TOOL_SCHEMAS, conversation=conversation
+                )
                 thought = str(decision.get("thought", ""))[:500]
                 backend_name = decision.get("_backend", self.backend.describe().get("name", "unknown"))
                 fallback_error = decision.get("_fallback_error")

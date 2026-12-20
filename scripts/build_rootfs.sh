@@ -21,6 +21,7 @@ PACKAGES=(
   xorg-server xf86-input-libinput xf86-video-vmware
   xinit openbox xterm xdotool xrandr xsetroot tint2 scrot feh
   font-dejavu font-misc-misc xkeyboard-config imagemagick
+  picom rofi font-jetbrains-mono-nerd papirus-icon-theme fastfetch jq xclip
 )
 
 # Embedded local inference (Alpine edge llama.cpp + its edge OpenSSL runtime).

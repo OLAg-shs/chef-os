@@ -20,11 +20,11 @@
     <titleLayout>NLIMC</titleLayout>
     <keepBorder>yes</keepBorder>
     <animateIconify>no</animateIconify>
-    <font place="ActiveWindow"><name>DejaVu Sans</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
-    <font place="InactiveWindow"><name>DejaVu Sans</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
-    <font place="MenuHeader"><name>DejaVu Sans</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
-    <font place="MenuItem"><name>DejaVu Sans</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
-    <font place="OnScreenDisplay"><name>DejaVu Sans</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
+    <font place="ActiveWindow"><name>JetBrainsMono Nerd Font</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
+    <font place="InactiveWindow"><name>JetBrainsMono Nerd Font</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="MenuHeader"><name>JetBrainsMono Nerd Font</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
+    <font place="MenuItem"><name>JetBrainsMono Nerd Font</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="OnScreenDisplay"><name>JetBrainsMono Nerd Font</name><size>9</size><weight>bold</weight><slant>normal</slant></font>
   </theme>
   <desktops>
     <number>1</number>
@@ -35,17 +35,34 @@
     <chainQuitKey>C-g</chainQuitKey>
     <keybind key="A-F4"><action name="Close"/></keybind>
     <keybind key="A-Tab"><action name="NextWindow"><interactive>yes</interactive></action></keybind>
-    <keybind key="A-F10"><action name="ToggleMaximize"/></keybind>
-    <keybind key="W-t"><action name="Execute"><command>xterm -bg '#0a0e17' -fg '#e8eefc' -fa 'DejaVu Sans Mono' -fs 10</command></action></keybind>
-    <keybind key="W-Return"><action name="Execute"><command>xterm -bg '#0a0e17' -fg '#e8eefc' -fa 'DejaVu Sans Mono' -fs 10</command></action></keybind>
-    <keybind key="W-c"><action name="Execute"><command>/usr/local/bin/chef-ui</command></action></keybind>
+    <keybind key="W-Return">
+      <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
+    </keybind>
+    <keybind key="W-t">
+      <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
+    </keybind>
+    <keybind key="W-space">
+      <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
+    </keybind>
+    <keybind key="W-a">
+      <action name="Execute"><command>/usr/local/bin/chef-ui --focus</command></action>
+    </keybind>
+    <keybind key="W-c">
+      <action name="Execute"><command>/usr/local/bin/chef-ui --center</command></action>
+    </keybind>
+    <keybind key="W-s">
+      <action name="Execute"><command>scrot /root/chef-workspace/screenshot-$(date +%s).png</command></action>
+    </keybind>
     <keybind key="W-r"><action name="ShowMenu" menu="root-menu"/></keybind>
   </keyboard>
   <mouse>
     <context name="Frame">
       <mousebind button="A-Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
       <mousebind button="A-Left" action="Drag"><action name="Move"/></mousebind>
-      <mousebind button="A-Right" action="Drag"><action name="Resize"/></mousebind>
+      <mousebind button="A-Right" action="Resize"/>
     </context>
     <context name="Titlebar">
       <mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>

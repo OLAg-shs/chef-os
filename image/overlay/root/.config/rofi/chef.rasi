@@ -1,0 +1,88 @@
+* {
+  bg: #0d0618f2;
+  bg-alt: #1a1030f2;
+  fg: #ede9fe;
+  muted: #a78bfa;
+  accent: #c084fc;
+  accent2: #f472b6;
+  cyan: #67e8f9;
+}
+
+window {
+  width: 640px;
+  background-color: @bg;
+  border: 2px;
+  border-color: @accent;
+  border-radius: 20px;
+  padding: 18px;
+  spacing: 0;
+}
+
+mainbox {
+  background-color: transparent;
+  spacing: 14px;
+}
+
+inputbar {
+  background-color: @bg-alt;
+  border: 1px;
+  border-color: #6d28d9cc;
+  border-radius: 14px;
+  padding: 12px 14px;
+  spacing: 10px;
+  children: [ prompt, entry ];
+}
+
+prompt {
+  background-color: transparent;
+  text-color: @accent2;
+  font: "JetBrainsMono Nerd Font bold 14";
+}
+
+entry {
+  background-color: transparent;
+  text-color: @fg;
+  placeholder: "Search apps or run a command…";
+  placeholder-color: @muted;
+}
+
+listview {
+  background-color: transparent;
+  columns: 1;
+  lines: 6;
+  spacing: 6px;
+  scrollbar: false;
+  fixed-height: false;
+  padding: 2px 0 0 0;
+}
+
+element {
+  background-color: transparent;
+  text-color: @fg;
+  padding: 10px 12px;
+  border-radius: 12px;
+  spacing: 12px;
+}
+
+element selected.normal {
+  background-color: #6d28d9e6;
+  text-color: #ffffff;
+  border: 1px;
+  border-color: @accent;
+}
+
+element-icon {
+  size: 26px;
+  background-color: transparent;
+}
+
+element-text {
+  background-color: transparent;
+  text-color: inherit;
+  vertical-align: 0.5;
+}
+
+message {
+  background-color: @bg-alt;
+  border-radius: 12px;
+}

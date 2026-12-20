@@ -1,74 +1,74 @@
-# ChefDark openbox theme (minimal high-contrast dark)
+# Chef OS — purple glass openbox theme
 border.width: 1
-padding.width: 3
-padding.height: 2
+padding.width: 4
+padding.height: 3
 window.handle.width: 2
 window.client.padding.width: 0
-window.*.border.color: #27344f
+window.*.border.color: #6d28d9
 
 window.active.title.bg: solid flat
-window.active.title.bg.color: #182135
-window.active.title.separator.color: #27344f
+window.active.title.bg.color: #1b1033
+window.active.title.separator.color: #6d28d9
 window.active.label.bg: parentrelative
-window.active.label.text.color: #e8eefc
+window.active.label.text.color: #f5f3ff
 window.active.label.text.font: shadow=n
 window.active.button.*.bg: flat solid border
-window.active.button.*.bg.color: #182135
-window.active.button.*.bg.border.color: #27344f
-window.active.button.*.image.color: #c7d3ea
-window.active.button.hover.bg.color: #27344f
-window.active.button.hover.bg.border.color: #2c3b5a
+window.active.button.*.bg.color: #1b1033
+window.active.button.*.bg.border.color: #3b1f63
+window.active.button.*.image.color: #e9d5ff
+window.active.button.hover.bg.color: #3b1f63
+window.active.button.hover.bg.border.color: #c084fc
 window.active.button.hover.image.color: #ffffff
-window.active.button.pressed.bg.color: #2c3b5a
+window.active.button.pressed.bg.color: #6d28d9
 window.active.button.pressed.image.color: #ffffff
 
 window.inactive.title.bg: solid flat
-window.inactive.title.bg.color: #0d1320
-window.inactive.title.separator.color: #1a2337
+window.inactive.title.bg.color: #120a22
+window.inactive.title.separator.color: #26133f
 window.inactive.label.bg: parentrelative
-window.inactive.label.text.color: #8493b0
+window.inactive.label.text.color: #a78bfa
 window.inactive.label.text.font: shadow=n
 window.inactive.button.*.bg: flat solid border
-window.inactive.button.*.bg.color: #0d1320
-window.inactive.button.*.bg.border.color: #1a2337
-window.inactive.button.*.image.color: #5c6b88
+window.inactive.button.*.bg.color: #120a22
+window.inactive.button.*.bg.border.color: #26133f
+window.inactive.button.*.image.color: #7c5da8
 
 window.*.handle.bg: solid flat
-window.*.handle.bg.color: #0d1320
+window.*.handle.bg.color: #120a22
 window.*.grip.bg: solid flat
-window.*.grip.bg.color: #0d1320
+window.*.grip.bg.color: #120a22
 
-menu.border.color: #27344f
+menu.border.color: #c084fc
 menu.border.width: 1
 menu.title.bg: solid flat
-menu.title.bg.color: #182135
-menu.title.text.color: #e8eefc
+menu.title.bg.color: #24113f
+menu.title.text.color: #f5f3ff
 menu.items.bg: solid flat
-menu.items.bg.color: #121827
-menu.items.text.color: #e8eefc
-menu.items.disabled.text.color: #5c6b88
+menu.items.bg.color: #120a22
+menu.items.text.color: #ede9fe
+menu.items.disabled.text.color: #6b5b8e
 menu.items.active.bg: solid flat
-menu.items.active.bg.color: #27344f
+menu.items.active.bg.color: #6d28d9
 menu.items.active.text.color: #ffffff
 menu.separator.width: 1
 menu.separator.padding.width: 0
-menu.separator.padding.height: 3
-menu.separator.color: #27344f
+menu.separator.padding.height: 4
+menu.separator.color: #3b1f63
 
 osd.bg: solid flat
-osd.bg.color: #121827
+osd.bg.color: #120a22
 osd.border.width: 1
-osd.border.color: #27344f
+osd.border.color: #c084fc
 osd.active.label.bg: parentrelative
-osd.active.label.text.color: #e8eefc
-osd.inactive.label.text.color: #8493b0
+osd.active.label.text.color: #f5f3ff
+osd.inactive.label.text.color: #a78bfa
 osd.hilight.bg: solid flat
-osd.hilight.bg.color: #27344f
+osd.hilight.bg.color: #3b1f63
 osd.unhilight.bg: solid flat
-osd.unhilight.bg.color: #121827
+osd.unhilight.bg.color: #120a22
 
-window.active.button.*.image.color: #c7d3ea
-window.active.button.hover.image.color: #7aa2f7
-window.inactive.button.*.image.color: #5c6b88
-window.active.handle.bg.color: #182135
-window.inactive.handle.bg.color: #0d1320
+window.active.button.*.image.color: #e9d5ff
+window.active.button.hover.image.color: #f0abfc
+window.inactive.button.*.image.color: #7c5da8
+window.active.handle.bg.color: #1b1033
+window.inactive.handle.bg.color: #120a22

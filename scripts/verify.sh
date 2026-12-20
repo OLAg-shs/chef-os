@@ -107,7 +107,7 @@ wins = " | ".join(w.get("title", "") for w in s.get("windows") or [])
 comms = {p.get("comm", "") for p in s.get("processes") or []}
 assert s.get("ok"), s
 assert "Chef OS" in wins, f"dashboard window missing: {wins!r}"
-for want in ("Xorg", "openbox", "tint2"):
+for want in ("Xorg", "openbox", "picom", "tint2"):
     assert want in comms, f"process {want} not running: {sorted(comms)}"
 print(f"[verify] windows: {wins}")
 PY
@@ -200,6 +200,41 @@ before = json.load(open(sys.argv[2])).get("result") or {}
 names = {e.get("name") for e in (before.get("entries") or [])}
 assert "agent-created.txt" not in names, sorted(names)
 print(f"[verify] /root/chef-workspace/test.txt exists ({len(r.get('content') or '')} bytes)")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" goal "what can you do?" --wait 120 --timeout 300 >"$OUT_DIR/goal-capabilities.json" \
+  || fail "capabilities goal failed"
+python3 - "$OUT_DIR/goal-capabilities.json" <<'PY' || fail "capabilities assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed" and not t.get("backend_error"), t
+assert t.get("steps_count", 0) == 0, t.get("steps_count")
+assert len((t.get("result") or "").strip()) > 10, t.get("result")
+print(f"[verify] local chat capabilities: {(t.get('result') or '')[:100]}")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" goal "what is the spec of this machine?" --wait 30 --timeout 120 >"$OUT_DIR/goal-machine-specs.json" \
+  || fail "machine specs goal failed"
+python3 - "$OUT_DIR/goal-machine-specs.json" <<'PY' || fail "machine specs assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed" and not t.get("backend_error"), t
+assert t.get("steps_count", 0) == 1, t.get("steps_count")
+res = t.get("result") or ""
+assert "Linux" in res and "Mem:" in res and "model name" in res, res[:300]
+print("[verify] machine specs reported from live system")
+PY
+bash "$CTL" --serial "$SERIAL_LOG" goal "open test.txt" --wait 20 >"$OUT_DIR/goal-open-test-txt.json" \
+  || fail "open test.txt goal failed"
+python3 - "$OUT_DIR/goal-open-test-txt.json" <<'PY' || fail "open test.txt assertion failed"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("status") == "completed" and not t.get("backend_error"), t
+assert t.get("steps_count", 0) == 1, t.get("steps_count")
+steps = t.get("steps") or []
+assert len(steps) == 1 and steps[0].get("tool") == "file_ops", steps
+args = steps[0].get("args") or {}
+assert args.get("action") == "read" and args.get("path") == "/root/chef-workspace/test.txt", args
+assert (steps[0].get("result") or {}).get("ok"), steps[0]
+print("[verify] open test.txt read the exact file in 1 step")
 PY
 PASS=$((PASS + 1))
 

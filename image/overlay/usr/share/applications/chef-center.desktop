@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chef Command Center
+Comment=Open the full Chef OS agent dashboard
+Exec=/usr/local/bin/chef-ui --center
+Icon=chef-center
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=false

@@ -36,17 +36,31 @@ SYSTEM_PROMPT = (
 
 
 LLAMA_SYSTEM_PROMPT = (
-    "You are Chef OS, a local root agent on Alpine Linux. You act on the machine only through tools. "
-    "Never claim success without a tool result; never answer machine state from memory. "
-    "Call exactly one tool per turn. Only skip tools for pure greetings (hi, hello) or when previous "
-    "tool observations already complete the goal; then reply briefly with no tool call. "
-    "System status: call run_shell with cmd 'uname -a; uptime; head -3 /proc/meminfo'. "
+    "You are Chef OS, a helpful local AI assistant and root agent running on this live Alpine Linux desktop. "
+    "You are a normal conversational assistant as well as an agent. For greetings, general questions, math, "
+    "jokes, stories, explanations, or questions about what you can do, answer directly and concisely without "
+    "calling a tool. Use a tool only when the user asks about this live machine or asks you to act on it. "
+    "For live machine info (CPU, memory, disk, kernel, OS release, hardware specs, processes, network), "
+    "call run_shell with a read-only command such as "
+    "'uname -sr; cat /etc/alpine-release; head -25 /proc/cpuinfo; free -m; df -h /'. "
     "Screenshot: call capture_screen with {}. Open terminal: call run_shell with cmd "
-    "'xterm -title Chef Terminal >/dev/null 2>&1 &'. "
-    "Create file: call file_ops action=write with exact path and content; verify: call file_ops "
-    "action=read with the same path. Bare test.txt means /root/chef-workspace/test.txt. "
-    "Continue building: run_shell to inspect kernel/memory/disk, file_ops write "
-    "/root/chef-workspace/os-build/PLAN.md, run_shell cat it, capture_screen."
+    "'xterm -bg \'#0d0818\' -fg \'#ede9fe\' -title \'Chef Terminal\' >/dev/null 2>&1 &'. "
+    "List files: call file_ops action=list with path. Read or open a file: call file_ops action=read with path. "
+    "Create or write a file: call file_ops action=write with path and content, then read it back to verify if asked. "
+    "Relative filenames are in /root/chef-workspace (test.txt means /root/chef-workspace/test.txt). "
+    "Call at most one tool per turn. After a tool result is shown, either call another tool or give a final "
+    "answer based only on the observed result. Never invent tool results. If a tool fails, change the "
+    "arguments or explain the failure; do not repeat the same failing call."
+)
+
+LLAMA_CHAT_PROMPT = (
+    "You are Chef OS, a friendly local AI assistant on an Alpine Linux desktop. "
+    "Reply naturally, helpfully and concisely, usually one to four sentences or a short list. "
+    "You can answer general questions, math, jokes, stories, explanations, and talk about what you can do. "
+    "You can also act on this live machine through tools when asked: inspect system specs, CPU, memory, "
+    "disk, network and processes; manage files in /root/chef-workspace; capture screenshots; open a "
+    "terminal; and control the mouse and keyboard. "
+    "Do not claim you have executed an action unless a tool was actually run."
 )
 
 
@@ -106,6 +120,13 @@ def _normalize(obj):
         raise ValueError(f"model chose unknown tool: {tool!r}")
     if not isinstance(args, dict):
         raise ValueError("tool args must be an object")
+    if tool == "file_ops":
+        args = dict(args)
+        action_name = str(args.get("action", "")).strip().lower()
+        mapped = {"create": "write", "save": "write", "open": "read", "view": "read",
+                  "cat": "read", "show": "read"}.get(action_name)
+        if mapped:
+            args["action"] = mapped
     action["tool"] = tool
     action["args"] = args
     return action
@@ -118,6 +139,18 @@ def _history_text(history):
         obs = res.get("stdout") or res.get("stderr") or res.get("error") or json.dumps({k: v for k, v in res.items() if k != "dmesg_tail"})[:600]
         lines.append(f"{i}. thought={step.get('thought','')!r} tool={step.get('tool')} args={json.dumps(step.get('args', {}))} observation={str(obs)[:1000]}")
     return "\n".join(lines) or "(none)"
+
+
+def _conversation_messages(conversation):
+    msgs = []
+    for goal, result in (conversation or [])[-3:]:
+        goal = str(goal or "").strip()
+        result = str(result or "").strip()
+        if not goal or not result:
+            continue
+        msgs.append({"role": "user", "content": goal[:300]})
+        msgs.append({"role": "assistant", "content": result[:800]})
+    return msgs
 
 
 _FILE_CREATE_RE = re.compile(r"\b(create|write|save|make|touch)\b", re.I)
@@ -188,7 +221,16 @@ def _is_build_goal(goal):
 
 def _is_status_goal(goal):
     g = (goal or "").lower()
-    return bool(re.search(r"system status|\b(cpu|memory|ram|load|uptime)\b", g))
+    return bool(re.search(
+        r"system status|\b(cpu|memory|ram|load|uptime)\b"
+        r"|\b(?:machine|system|hardware|computer)\s+(?:specs?|specifications?|info|details)\b"
+        r"|\bspecs?\s+of\s+(?:this|the)\s+(?:machine|system|computer|vm)\b"
+        r"|\bwhat\s+are\s+(?:the|this|your)\s+(?:specs?|specifications?)\b"
+        r"|\bwhat\s+(?:machine|system|os|hardware)\b"
+        r"|\b(?:kernel|os|alpine)\s+(?:version|release)\b"
+        r"|\bwhat\s+(?:kernel|os|version)\b",
+        g,
+    ))
 
 
 def _is_disk_goal(goal):
@@ -215,11 +257,38 @@ def _is_list_goal(goal):
     ))
 
 
+_READ_VERBS_RE = re.compile(
+    r"\b(open|read|show|cat|view|print|display|contents?|what(?:'s| is) in)\b",
+    re.I,
+)
+
+
 def _is_read_goal(goal):
-    g = (goal or "").lower()
-    return bool(_FILE_PATH_RE.search(goal or "")) and not _FILE_CREATE_RE.search(goal or "") and any(
-        w in g for w in ("read", "show me", "show the", "cat ", "content", "display")
-    )
+    text = goal or ""
+    if _FILE_CREATE_RE.search(text) or _is_terminal_goal(text):
+        return False
+    return bool(_file_target(text) and _READ_VERBS_RE.search(text))
+
+
+_CAPABILITY_RE = re.compile(
+    r"^\s*(?:what\s+(?:all\s+)?(?:can|do)\s+(?:you|u)\s+do"
+    r"|what\s+are\s+(?:you|u)\s+capable\s+of"
+    r"|what\s+are\s+your\s+(?:capabilities|skills|commands|features)"
+    r"|what\s+can\s+i\s+(?:ask|do)|help|commands"
+    r"|list\s+(?:your\s+)?(?:capabilities|commands|features))[\s?!.]*$",
+    re.I,
+)
+CAPABILITY_TEXT = (
+    "I'm Chef OS, your local AI assistant and root agent on Alpine Linux. I can chat and answer "
+    "general questions, report live system specs and disk usage, capture screenshots, open a terminal, "
+    "control the mouse and keyboard, and create, read, list or search files in /root/chef-workspace. "
+    "Try: what is the spec of this machine?, screenshot, open terminal, "
+    "create test.txt in /root/chef-workspace, open test.txt, or what files are in /root/chef-workspace."
+)
+
+
+def _is_capability_goal(goal):
+    return bool(_CAPABILITY_RE.match((goal or "").strip()))
 
 
 def _is_mouse_goal(goal):
@@ -228,13 +297,42 @@ def _is_mouse_goal(goal):
 
 
 def _is_type_goal(goal):
-    return bool(re.search(r"\btype\s+", (goal or "").lower()))
+    return bool(re.match(r"^\s*(?:please\s+)?type\s+", goal or "", re.I))
+
+
+_TOOL_ACTION_RE = re.compile(
+    r"\b(install|uninstall|remove|upgrade|downgrade|purge|start|stop|restart|reload|"
+    r"enable|disable|execute|run|launch|kill|pkill|mount|unmount|reboot|shutdown|"
+    r"suspend|capture)\b",
+    re.I,
+)
+_SYSTEM_NOUN = (
+    r"(?:system|machine|hardware|specs?|cpu|memory|ram|disk|storage|filesystem|kernel|os|alpine|"
+    r"uptime|load|process(?:es)?|service(?:s)?|package(?:s)?|network|ip|interfaces?|"
+    r"screenshot|windows?|terminal)"
+)
+_TOOL_QUERY_RE = re.compile(
+    r"\b(?:show|list|check|inspect|display|diagnose|troubleshoot)\s+"
+    r"(?:the\s+|my\s+|current\s+|all\s+|this\s+)?" + _SYSTEM_NOUN + r"\b"
+    r"|\bwhat(?:'s| is| are)\s+(?:the\s+|my\s+|this\s+)?(?:machine\s+|system\s+)?" + _SYSTEM_NOUN + r"\b"
+    r"|\bwhat\s+(?:machine|system|hardware|os)\b"
+    r"|\bhow\s+(?:much|many)\s+(?:ram|memory|disk|storage|space|cpu|cores?|processes?)\b"
+    r"|\b(?:whoami|hostname|uname)\b",
+    re.I,
+)
+
+
+def _needs_tools(goal):
+    """Decide whether a non-deterministic goal needs live machine tools instead of plain chat."""
+    text = goal or ""
+    return bool(_TOOL_ACTION_RE.search(text) or _TOOL_QUERY_RE.search(text))
 
 
 def _deterministic_safety_goal(goal):
     """Goals the offline planner handles more reliably than a tiny local model."""
     return bool(
-        _heuristic_file_request(goal)
+        _is_capability_goal(goal)
+        or _heuristic_file_request(goal)
         or _is_build_goal(goal)
         or _is_status_goal(goal)
         or _is_disk_goal(goal)
@@ -252,7 +350,7 @@ class HeuristicBackend:
 
     name = "heuristic"
 
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         g = goal.lower()
         done = [(s.get("tool"), s.get("args") or {}) for s in history]
         has = lambda tool, pred=lambda a: True: any(t == tool and pred(a) for t, a in done)  # noqa: E731
@@ -273,6 +371,9 @@ class HeuristicBackend:
             else:
                 detail = "error: " + str(res.get("error") or res.get("stderr") or "unknown")[:500]
             return {"thought": "returning final summary", "final": f"{prefix} {detail}"[:4000]}
+
+        if _is_capability_goal(goal):
+            return {"thought": "Listing built-in Chef OS capabilities.", "final": CAPABILITY_TEXT}
 
         wants_build = _is_build_goal(goal)
         if wants_build:
@@ -345,15 +446,15 @@ class HeuristicBackend:
         if wants_terminal and not has("run_shell", lambda a: "xterm" in str(a.get("cmd", ""))):
             return {"thought": "Opening a terminal window on the live display.",
                     "tool": "run_shell",
-                    "args": {"cmd": "xterm -bg '#0d1117' -fg '#e6edf3' -fa 'DejaVu Sans Mono' -fs 10 -title 'Chef Terminal' >/dev/null 2>&1 &"}}
+                    "args": {"cmd": "xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1 >/dev/null 2>&1 &"}}
         if wants_disk and not has("run_shell", lambda a: "df" in str(a.get("cmd", ""))):
             return {"thought": "Checking mounted filesystem usage.",
                     "tool": "run_shell",
                     "args": {"cmd": "df -h /"}}
-        if wants_status and not has("run_shell", lambda a: "uptime" in str(a.get("cmd", "")) or "meminfo" in str(a.get("cmd", ""))):
-            return {"thought": "Collecting kernel, load and memory status.",
+        if wants_status and not has("run_shell", lambda a: "uname" in str(a.get("cmd", "")) and ("cpuinfo" in str(a.get("cmd", "")) or "meminfo" in str(a.get("cmd", "")))):
+            return {"thought": "Collecting live kernel, CPU, memory and disk status.",
                     "tool": "run_shell",
-                    "args": {"cmd": "uname -a; uptime; head -3 /proc/meminfo"}}
+                    "args": {"cmd": "echo ===KERNEL===; uname -sr; echo ===ARCH===; uname -m; echo ===ALPINE===; cat /etc/alpine-release; echo ===CPU===; grep -m1 'model name' /proc/cpuinfo; echo cores:; grep -c ^processor /proc/cpuinfo; echo ===MEMORY===; free -m | head -2; echo ===DISK===; df -h / | tail -1; echo ===UPTIME===; uptime"}}
         if wants_mouse and not has("input_mouse"):
             m = re.search(r"(\d{2,5})\s*[,\s]\s*(\d{2,5})", g)
             x, y = (int(m.group(1)), int(m.group(2))) if m else (420, 300)
@@ -377,13 +478,32 @@ class HeuristicBackend:
                     "tool": "file_ops",
                     "args": {"action": "list"}}
         if _is_read_goal(goal):
-            read_path = _FILE_PATH_RE.search(goal)
-            if read_path:
-                path = read_path.group(1).rstrip(".)]")
-                if not has("file_ops", lambda a: str(a.get("action", "")).lower() == "read" and a.get("path") == path):
-                    return {"thought": f"Reading {path} from the workspace.",
-                            "tool": "file_ops",
-                            "args": {"action": "read", "path": path}}
+            path = _file_target(goal)
+            if path:
+                def read_step(ok):
+                    return any(
+                        s.get("tool") == "file_ops"
+                        and str((s.get("args") or {}).get("action", "")).lower() == "read"
+                        and (s.get("args") or {}).get("path") == path
+                        and bool((s.get("result") or {}).get("ok")) is ok
+                        for s in history
+                    )
+
+                if read_step(True):
+                    return final_from_last(f"File read: {path}.")
+                if read_step(False):
+                    failed = next(
+                        (s.get("result") or {} for s in reversed(history)
+                         if s.get("tool") == "file_ops"
+                         and str((s.get("args") or {}).get("action", "")).lower() == "read"
+                         and (s.get("args") or {}).get("path") == path),
+                        {},
+                    )
+                    detail = str(failed.get("error") or failed.get("stderr") or "unknown error")[:300]
+                    return {"thought": f"Could not read {path}.", "final": f"Could not read {path}: {detail}", "failed": True}
+                return {"thought": f"Reading {path} from the workspace.",
+                        "tool": "file_ops",
+                        "args": {"action": "read", "path": path}}
         if history:
             return final_from_last()
         return {
@@ -481,7 +601,24 @@ class LlamaServerBackend:
             raise ValueError("empty model response")
         return {"thought": "", "final": content[:4000]}
 
-    def _call(self, goal, history):
+    def _chat_reply(self, goal, conversation=None):
+        msg = self._chat({
+            "model": self.model,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": 200,
+            "messages": (
+                [{"role": "system", "content": LLAMA_CHAT_PROMPT}]
+                + _conversation_messages(conversation)
+                + [{"role": "user", "content": goal}]
+            ),
+        })
+        content = (msg.get("content") or "").strip()
+        if not content:
+            raise ValueError("empty model response")
+        return {"thought": "", "final": content[:4000]}
+
+    def _call(self, goal, history, conversation=None):
         if not history and _is_pure_greeting(goal):
             return self._greet(goal)
         prompt = (
@@ -492,11 +629,12 @@ class LlamaServerBackend:
             "model": self.model,
             "stream": False,
             "temperature": 0,
-            "max_tokens": 260,
-            "messages": [
-                {"role": "system", "content": LLAMA_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
+            "max_tokens": 200,
+            "messages": (
+                [{"role": "system", "content": LLAMA_SYSTEM_PROMPT}]
+                + _conversation_messages(conversation)
+                + [{"role": "user", "content": prompt}]
+            ),
             "tools": self._tools(),
             "tool_choice": "auto",
         }
@@ -520,13 +658,18 @@ class LlamaServerBackend:
             raise ValueError("empty model response")
         return {"thought": "", "final": content[:4000]}
 
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         if _deterministic_safety_goal(goal):
             action = self.fallback.next_action(goal, history, tool_schemas)
             action["_backend"] = "heuristic"
             return action
         try:
-            action = _call_with_retry(lambda: self._call(goal, history))
+            if not history and _is_pure_greeting(goal):
+                action = _call_with_retry(lambda: self._greet(goal))
+            elif history or _needs_tools(goal):
+                action = _call_with_retry(lambda: self._call(goal, history, conversation))
+            else:
+                action = _call_with_retry(lambda: self._chat_reply(goal, conversation))
             action["_backend"] = self.name
             self.last_error = None
             return action
@@ -654,7 +797,7 @@ class OllamaBackend:
             return _normalize({"thought": msg.get("content", ""), "tool": call.get("name"), "args": args})
         return _normalize(_strip_json(msg.get("content", "")))
 
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         try:
             action = _call_with_retry(lambda: self._call(goal, history))
             action["_backend"] = self.name
@@ -721,7 +864,7 @@ class OpenAIBackend:
             return _normalize({"thought": msg.get("content", ""), "tool": call.get("name"), "args": args})
         return _normalize(_strip_json(msg.get("content", "")))
 
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         try:
             action = _call_with_retry(lambda: self._call(goal, history))
             action["_backend"] = self.name

@@ -234,7 +234,8 @@ def classify(tool, args):
 
     if tool == "file_ops":
         action = str(args.get("action", "read")).strip().lower()
-        action = {"create": "write", "save": "write"}.get(action, action)
+        action = {"create": "write", "save": "write", "open": "read", "view": "read",
+                  "cat": "read", "show": "read"}.get(action, action)
         raw_path = str(args.get("path", "/root/chef-workspace"))
         path = os.path.abspath(os.path.expanduser(raw_path))
         if action in ("read", "list", "search") and is_credential_path(path):

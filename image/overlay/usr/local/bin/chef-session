@@ -49,15 +49,24 @@ if [ ! -S /tmp/.X11-unix/X0 ]; then
 fi
 log "Xorg ready on :0"
 
-xsetroot -solid '#0a0e17' >/dev/null 2>&1 || true
-if [ -f /usr/share/backgrounds/chef-os.png ]; then
-  feh --bg-fill /usr/share/backgrounds/chef-os.png >/dev/null 2>&1 || true
-fi
+xsetroot -solid '#090414' >/dev/null 2>&1 || true
 if [ -f /root/.Xresources ] && command -v xrdb >/dev/null 2>&1; then
   xrdb -merge /root/.Xresources >/dev/null 2>&1 || true
 fi
 /usr/bin/openbox --config-file /root/.config/openbox/rc.xml >/run/chef/openbox.log 2>&1 &
 OPENBOX_PID=$!
+
+# Purple-glass compositing (rounded corners, translucency, soft shadows).
+if [ -x /usr/bin/picom ]; then
+  /usr/bin/picom --config /root/.config/picom/picom.conf >/run/chef/picom.log 2>&1 &
+  PICOM_PID=$!
+  sleep 0.4
+fi
+
+# Set the wallpaper after compositor startup so the root pixmap is composited.
+if [ -f /usr/share/backgrounds/chef-os.png ]; then
+  feh --bg-fill /usr/share/backgrounds/chef-os.png >/run/chef/feh.log 2>&1 || true
+fi
 
 # Optional boot cmdline hints: chef.agent_http=0.0.0.0:8787,
 # chef.ollama_url=http://host:11434, chef.detect_host_ollama=1.
@@ -167,7 +176,7 @@ if [ ! -S /run/chef/agent.sock ]; then
   tail -n 5 /run/chef/agentd.log > /dev/console 2>/dev/null || true
 fi
 
-# Riced floating dark panel.
+# Riced floating purple-glass top panel.
 if [ -f /root/.config/tint2/chef-tint2rc ]; then
   tint2 -c /root/.config/tint2/chef-tint2rc >/run/chef/tint2.log 2>&1 &
 else

@@ -13,6 +13,7 @@ sys.path.insert(0, ROOT)
 
 from agentd import policy  # noqa: E402
 from agentd.agent import AgentEngine  # noqa: E402
+from agentd import backends as backends_mod  # noqa: E402
 from agentd.backends import (  # noqa: E402
     HeuristicBackend, LlamaServerBackend, OllamaBackend, _heuristic_file_request, build_backend,
 )
@@ -32,7 +33,7 @@ class ScriptedBackend:
     def __init__(self, actions):
         self.actions = list(actions)
 
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         if len(self.actions) > 1:
             return self.actions.pop(0)
         return self.actions[0]
@@ -42,7 +43,7 @@ class ScriptedBackend:
 
 
 class CountingBackend:
-    def next_action(self, goal, history, tool_schemas=None):
+    def next_action(self, goal, history, tool_schemas=None, conversation=None):
         return shell(f"echo step {len(history)}")
 
     def describe(self):
@@ -86,6 +87,8 @@ def check_policy():
         ("file_ops", {"action": "write", "path": "/root/chef-workspace/os-build/PLAN.md", "content": "x"}, "safe"),
         ("file_ops", {"action": "create", "path": "/tmp/chef-selfcheck.txt", "content": "x"}, "safe"),
         ("file_ops", {"action": "create", "path": "/etc/passwd", "content": "x"}, "confirm"),
+        ("file_ops", {"action": "open", "path": "/root/chef-workspace/test.txt"}, "safe"),
+        ("file_ops", {"action": "view", "path": "/etc/shadow"}, "blocked"),
         ("file_ops", {"action": "read", "path": "/run/chef/agent.token"}, "blocked"),
         ("file_ops", {"action": "write", "path": "/etc/passwd", "content": "x"}, "confirm"),
     ]
@@ -169,6 +172,11 @@ def check_completion_gate():
     assert "does not exist" in task["result"], task["result"]
     assert not os.path.exists(path), path
 
+    eng, _ = engine_with([{"thought": "", "final": "Linux shines bright,\nA kernel in quiet code,\nChef OS runs."}])
+    task = eng.start_goal("write a haiku about linux")
+    assert task["status"] == "completed", task
+    assert "kernel" in (task["result"] or ""), task["result"]
+
     write = {"thought": "write", "tool": "file_ops",
              "args": {"action": "write", "path": path, "content": "hello"}}
     eng, _ = real_engine_with([write, DONE])
@@ -229,6 +237,32 @@ def check_file_write_and_verify():
     assert os.path.exists(barefile), task
     os.unlink(barefile)
     os.rmdir(baredir)
+
+    from agentd import backends as backends_mod
+    assert backends_mod._file_target("open test.txt") == "/root/chef-workspace/test.txt"
+    assert backends_mod._is_read_goal("open test.txt")
+    read_path = f"/tmp/chef-selfcheck-open-{os.getpid()}.txt"
+    with open(read_path, "w", encoding="utf-8") as fh:
+        fh.write("open-me\n")
+    eng, _ = heuristic_engine()
+    task = eng.start_goal(f"open {read_path}")
+    assert task["status"] == "completed" and "open-me" in task["result"], task
+    assert task["steps_count"] == 1, task
+    os.unlink(read_path)
+    eng, _ = heuristic_engine()
+    task = eng.start_goal(f"open {read_path}")
+    assert task["status"] == "failed" and "Could not read" in task["result"], task
+    assert task["steps_count"] == 1, task
+
+    eng, _ = heuristic_engine()
+    task = eng.start_goal("what can you do?")
+    assert task["status"] == "completed" and "create, read, list" in task["result"], task
+    assert task["steps_count"] == 0, task
+
+    eng, _ = heuristic_engine()
+    task = eng.start_goal("what is the spec of this machine?")
+    assert task["status"] == "completed" and task["steps_count"] == 1, task
+    assert "Linux" in (task["result"] or ""), task["result"]
 
 
 def check_backend_selection():
@@ -329,15 +363,30 @@ def check_llama_backend():
         greeting = backend.next_action("hi", [])
         assert greeting.get("final") == "Hi from the local greeting model.", greeting
         assert "tools" not in seen[0][2] and seen[0][2]["max_tokens"] == 24, seen[0][2]
-        first = backend.next_action("inspect echo", [])
+        assert not backends_mod._needs_tools("what is 2+2?"), "math should be plain chat"
+        assert not backends_mod._needs_tools("tell me a joke"), "chat should not force tools"
+        assert backends_mod._needs_tools("run uname -a"), "machine action should use tools"
+        first = backend.next_action("run echo hi", [])
         assert first.get("tool") == "run_shell" and first["args"]["cmd"] == "echo hi", first
-        second = backend.next_action("inspect echo", [{"thought": "", "tool": "run_shell", "args": {"cmd": "echo hi"},
-                                                      "result": {"ok": True, "stdout": "hi"}}])
+        second = backend.next_action("run echo hi", [{"thought": "", "tool": "run_shell", "args": {"cmd": "echo hi"},
+                                                     "result": {"ok": True, "stdout": "hi"}}])
         assert second.get("final") == "Hello from the local model.", second
         assert backend.describe().get("mode") == "local", backend.describe()
         assert len(seen) >= 3 and all(s[0] == "/v1/chat/completions" for s in seen), seen
         assert all(s[1] == "Bearer selfcheck-key" for s in seen), seen
         assert any(t.get("function", {}).get("name") == "file_ops" for t in seen[1][2].get("tools", [])), seen[1][2]
+        count = len(seen)
+        cap = backend.next_action("what can you do?", [])
+        assert cap.get("_backend") == "heuristic" and "local AI assistant" in cap.get("final", ""), cap
+        assert len(seen) == count, "deterministic capability reply must not call the local model"
+        backend.next_action("another one", [], conversation=[("tell me a joke", "Why did the chicken cross the road?")])
+        msgs = seen[-1][2]["messages"]
+        assert any(m.get("role") == "assistant" and "chicken" in m.get("content", "") for m in msgs), msgs
+        count = len(seen)
+        read = backend.next_action("open test.txt", [])
+        assert read.get("_backend") == "heuristic" and read.get("tool") == "file_ops", read
+        assert read["args"] == {"action": "read", "path": "/root/chef-workspace/test.txt"}, read
+        assert len(seen) == count, "deterministic goals must not call the local model"
     finally:
         for k, value in saved_proxy.items():
             if value is None:

@@ -22,7 +22,7 @@ LOG_PATH = os.environ.get("CHEF_LLAMA_LOG", os.path.join(RUN_DIR, "llama.log"))
 LLAMA_SERVER = os.environ.get("CHEF_LLAMA_SERVER", "/usr/bin/llama-server")
 MOUNT_BASE = os.path.join(RUN_DIR, "model-disks")
 DISK_ROOTS = ("/usr/local/share/chef-models", "/opt/models")
-DEFAULT_MODEL = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+DEFAULT_MODEL = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
 HOST = "127.0.0.1"
 FS_TYPES = ("ext4", "vfat", "exfat", "ntfs3")
 STORAGE_MODULES = (
@@ -56,7 +56,7 @@ def _env_int(name, default, low, high):
 
 # shortcut: fixed simple knobs for the 4 GB live image; expose as env/cmdline if larger hosts need tuning.
 THREADS = _env_int("CHEF_LLAMA_THREADS", 4, 1, 16)
-CTX_SIZE = _env_int("CHEF_LLAMA_CTX_SIZE", 2048, 512, 16384)
+CTX_SIZE = _env_int("CHEF_LLAMA_CTX_SIZE", 4096, 512, 16384)
 START_TIMEOUT = _env_int("CHEF_MODEL_START_TIMEOUT", 150, 10, 600)
 
 

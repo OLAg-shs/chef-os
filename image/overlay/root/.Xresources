@@ -1,22 +1,24 @@
-! Chef OS Tokyo-night style xterm palette
-XTerm*background: #0a0e17
-XTerm*foreground: #e8eefc
-XTerm*cursorColor: #7aa2f7
-XTerm*faceName: DejaVu Sans Mono
+! Chef OS purple-night palette (Xft)
+XTerm*background: #0d0818
+XTerm*foreground: #ede9fe
+XTerm*cursorColor: #c084fc
+XTerm*faceName: JetBrainsMono Nerd Font
 XTerm*faceSize: 10
-XTerm*color0: #15161e
-XTerm*color1: #f7768e
-XTerm*color2: #9ece6a
-XTerm*color3: #e0af68
-XTerm*color4: #7aa2f7
-XTerm*color5: #bb9af7
-XTerm*color6: #7dcfff
-XTerm*color7: #c0caf5
-XTerm*color8: #414868
-XTerm*color9: #ff899d
-XTerm*color10: #b9f27c
-XTerm*color11: #f4b678
-XTerm*color12: #8db0ff
-XTerm*color13: #c7a9ff
-XTerm*color14: #9ed8ff
-XTerm*color15: #e8eefc
+XTerm*color0: #120a22
+XTerm*color1: #fb7185
+XTerm*color2: #86efac
+XTerm*color3: #fde68a
+XTerm*color4: #c4b5fd
+XTerm*color5: #f0abfc
+XTerm*color6: #67e8f9
+XTerm*color7: #ede9fe
+XTerm*color8: #6b5b8e
+XTerm*color9: #fda4af
+XTerm*color10: #bbf7d0
+XTerm*color11: #fef3c7
+XTerm*color12: #ddd6fe
+XTerm*color13: #f5d0fe
+XTerm*color14: #a5f3fc
+XTerm*color15: #ffffff
+XTerm*internalBorder: 8
+XTerm*cursorBlink: false
