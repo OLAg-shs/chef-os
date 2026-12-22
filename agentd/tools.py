@@ -1038,6 +1038,69 @@ class AgentTools:
         except OSError:
             return []
 
+    def _network_status(self):
+        """Read live network interfaces, IPv4 addresses, default route and DNS servers."""
+        out = {"interfaces": [], "default_route": None, "dns_servers": []}
+        addrs = {}
+        res = self._cmd(["ip", "-4", "addr"], timeout=10)
+        if res.get("ok"):
+            cur = None
+            for line in res.get("stdout", "").splitlines():
+                m = re.match(r"^\d+:\s+([^:@\s]+)(?:@\S+)?:\s+", line)
+                if m:
+                    cur = m.group(1)
+                    addrs.setdefault(cur, [])
+                    continue
+                m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", line)
+                if m and cur:
+                    addrs.setdefault(cur, []).append(m.group(1))
+        try:
+            names = sorted(os.listdir("/sys/class/net"))
+        except OSError:
+            names = []
+        for name in names:
+            base = f"/sys/class/net/{name}"
+            wireless = os.path.isdir(f"{base}/wireless") or os.path.isdir(f"{base}/phy80211")
+            state = ""
+            try:
+                state = open(f"{base}/operstate", "r", encoding="utf-8").read().strip()
+            except OSError:
+                pass
+            out["interfaces"].append({
+                "name": name,
+                "wireless": wireless,
+                "state": state,
+                "ipv4": addrs.get(name, []),
+            })
+        res = self._cmd(["ip", "route"], timeout=10)
+        if res.get("ok"):
+            for line in res.get("stdout", "").splitlines():
+                if line.startswith("default "):
+                    out["default_route"] = line.strip()
+                    break
+        try:
+            for line in open("/etc/resolv.conf", "r", encoding="utf-8"):
+                m = re.match(r"^\s*nameserver\s+(\S+)", line)
+                if m:
+                    out["dns_servers"].append(m.group(1))
+        except OSError:
+            pass
+        return out
+
+    def _no_wifi_error(self, network):
+        bits = ["no Wi-Fi adapter is present on this machine"]
+        ifaces = (network or {}).get("interfaces") or []
+        wired = [i for i in ifaces if not i.get("wireless") and i.get("name") != "lo"]
+        if wired:
+            items = []
+            for i in wired:
+                ip = ", ".join(i.get("ipv4") or []) or "no IPv4 address"
+                items.append(f"{i.get('name')} ({i.get('state') or 'unknown'}, {ip})")
+            bits.append("wired network: " + "; ".join(items))
+            rt = (network or {}).get("default_route")
+            bits.append("default route: " + str(rt).strip() if rt else "no default route")
+        return "; ".join(bits)
+
     def wireless_ctl(self, args):
         args = args or {}
         device = str(args.get("device", "wifi")).strip().lower()
@@ -1068,17 +1131,26 @@ class AgentTools:
                 if btctl:
                     res = self._cmd([btctl, "show"], timeout=10)
                     out["bluetoothctl"] = res.get("stdout", "").strip()
+            if device == "wifi":
+                out["wifi_hardware"] = bool(out["wifi_interfaces"])
+                out["network"] = self._network_status()
             return out
 
         # on/off: radios are switched with rfkill when present.
+        wifi_ifaces = self._wireless_interfaces() if device == "wifi" else []
+        network = self._network_status() if device == "wifi" else None
         if rfkill:
             res = self._cmd([rfkill, "unblock" if action == "on" else "block", kind], timeout=15)
             res.update({"device": device, "action": action, "method": "rfkill"})
+            if device == "wifi":
+                res.update({"wifi_hardware": bool(wifi_ifaces), "wifi_interfaces": wifi_ifaces, "network": network})
+                if not wifi_ifaces and not res.get("ok"):
+                    res["error"] = self._no_wifi_error(network)
             return res
         if device == "wifi":
-            ifaces = self._wireless_interfaces()
-            if not ifaces:
-                return {"ok": False, "error": "no wifi interface found and rfkill is not installed"}
+            if not wifi_ifaces:
+                return {"ok": False, "error": self._no_wifi_error(network),
+                        "wifi_hardware": False, "wifi_interfaces": [], "network": network}
             results = []
             ok = True
             for iface in ifaces:

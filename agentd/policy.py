@@ -102,7 +102,8 @@ def _safe_command(cmd, args):
         mutators = {"set", "add", "del", "delete", "flush", "change", "replace", "up", "down", "append", "prepend"}
         if any(a in mutators for a in args):
             return False
-        return not args or "show" in args or args[0] in ("a", "addr", "addrlabel", "link", "route", "r", "neigh", "rule")
+        pos = [a for a in args if not a.startswith("-")]
+        return not args or "show" in args or not pos or pos[0] in ("a", "addr", "addrlabel", "link", "route", "r", "neigh", "rule")
     return True
 
 

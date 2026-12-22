@@ -868,6 +868,14 @@ class ChefDock:
         self._button(foot, "Open Command Center →", self._open_center, bg="#28282d",
                      fg=MUTED, hover="#34343a", font=(MONO, 7, "bold"),
                      padx=8, pady=3).pack(side="right")
+        self._approval_id = None
+        self.appr_frame = tk.Frame(foot, bg="#17171a")
+        self._button(self.appr_frame, "Approve ✓", lambda: self._respond_approval(True),
+                     bg="#2d4a33", fg=CREAM, hover="#3a6042", font=(MONO, 7, "bold"),
+                     padx=8, pady=3).pack(side="left", padx=(0, 4))
+        self._button(self.appr_frame, "Reject ✕", lambda: self._respond_approval(False),
+                     bg="#4a2d33", fg=CREAM, hover="#603a42", font=(MONO, 7, "bold"),
+                     padx=8, pady=3).pack(side="left")
 
     # ---------- placeholder / focus ----------
     def _show_placeholder(self):
@@ -945,6 +953,11 @@ class ChefDock:
         if not goal or self._placeholder or goal == PLACEHOLDER:
             return
         self.busy = True
+        self._approval_id = None
+        try:
+            self.appr_frame.pack_forget()
+        except (AttributeError, tk.TclError):
+            pass
         self.send_btn.configure(text="…", state="disabled")
         self._set_panel("THINKING", "local model", "Working on it…", ACCENT, "0 steps")
         self._show_panel()
@@ -986,11 +999,18 @@ class ChefDock:
         meta = f"{len(steps)} step" + ("" if len(steps) == 1 else "s")
         if tools:
             meta += " · " + ", ".join(tools)
+        pending = task.get("pending") or {}
+        self._approval_id = pending.get("approval_id") if status == "awaiting_approval" else None
         if status == "completed":
             label, color = "DONE", GREEN
         elif status == "awaiting_approval":
             label, color = "APPROVAL NEEDED", YELLOW
-            if not result:
+            if pending:
+                reason = str(pending.get("reason") or "needs approval")
+                args = json.dumps(pending.get("args") or {})
+                result = (f"Approve this action?\n{pending.get('tool')} {args}\nReason: {reason}\n"
+                          "Use Approve or Reject below.")
+            elif not result:
                 result = "This action needs your approval. Open Command Center to approve or reject it."
         elif status == "blocked":
             label, color = "BLOCKED", RED
@@ -1001,10 +1021,42 @@ class ChefDock:
         if not result:
             result = "(no output)"
         self._set_panel(label, meta, result[:4000], color, meta)
+        try:
+            if self._approval_id:
+                if not self.appr_frame.winfo_ismapped():
+                    self.appr_frame.pack(side="right", padx=(0, 6))
+            else:
+                self.appr_frame.pack_forget()
+        except tk.TclError:
+            pass
         self._show_panel()
         self.entry.delete(0, "end")
         self._placeholder = False
         self._show_placeholder()
+
+    def _respond_approval(self, approve):
+        aid = self._approval_id
+        if not aid or self.busy:
+            return
+        self.busy = True
+        self._approval_id = None
+        try:
+            self.appr_frame.pack_forget()
+        except tk.TclError:
+            pass
+        self.send_btn.configure(text="…", state="disabled")
+        self.resp_status.configure(text="APPROVING" if approve else "REJECTING", fg=ACCENT)
+        self.resp_meta.configure(text=str(aid))
+
+        def worker():
+            try:
+                data = _api_json("POST", "/approve",
+                                 {"approval_id": aid, "approve": approve}, timeout=300)
+                self.q.put(("result", data))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("result", {"ok": False, "error": str(exc)}))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_center(self):
         cmd = (["/usr/local/bin/chef-ui", "--center"]

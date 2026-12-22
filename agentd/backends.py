@@ -67,10 +67,12 @@ LLAMA_CHAT_PROMPT = (
     "You are Chef OS, a friendly local AI assistant on an Alpine Linux desktop. "
     "Reply naturally, helpfully and concisely, usually one to four sentences or a short list. "
     "You can answer general questions, math, jokes, stories, explanations, and talk about what you can do. "
-    "You can also act on this live machine through tools when asked: inspect system specs, CPU, memory, "
-    "disk, network and processes; open apps and the web browser; switch Wi-Fi and Bluetooth on or off; "
-    "load or unload kernel drivers; analyze images and screenshots; remove installed apps; manage "
-    "files in /root/chef-workspace; capture screenshots; open a terminal; and control the mouse and keyboard. "
+    "You DO have working root tools connected to this live machine; never say you have no tools or no access. "
+    "You can act on this live machine through tools when asked: inspect system specs, CPU, memory, "
+    "disk, network and processes; run shell commands; open apps and the web browser; switch Wi-Fi and "
+    "Bluetooth on or off; load or unload kernel drivers; analyze images and screenshots; remove installed "
+    "apps; manage files in /root/chef-workspace; capture screenshots; open a terminal; and control the "
+    "mouse and keyboard. "
     "Do not claim you have executed an action unless a tool was actually run."
 )
 
@@ -335,6 +337,52 @@ _IMAGE_WORD_RE = re.compile(
     r"\b(image|picture|photo|screenshot|screen\s*shot|png|jpe?g|gif|webp|bmp|screen)\b", re.I
 )
 _MODULE_WORD_RE = re.compile(r"\b(?:kernel\s+)?(modules?|drivers?|modprobe|rmmod)\b", re.I)
+_NETWORK_RE = re.compile(
+    r"\b(network|internet|connection|connectivity|online|offline|ip\s+address|my\s+ip|ip\s+addr|"
+    r"dns|gateway|route|ethernet|wired)\b",
+    re.I,
+)
+_NETWORK_ACTION_RE = re.compile(
+    r"\b(status|check|show|list|test|diagnose|troubleshoot|my\s+ip|ip\s+address|ip\s+addr|connected|"
+    r"connection|connectivity|online|offline|working|gateway|dns|route|ethernet|wired|configure|ping)\b",
+    re.I,
+)
+_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:run|execute|exec)\s+"
+    r"(?:the\s+)?(?:shell\s+|system\s+)?(?:command\s+)?[`\"']?(.+?)[`\"']?\s*[.!]?\s*$",
+    re.I,
+)
+_IMPERATIVE_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|i\s+want\s+(?:you\s+)?to\s+|i\s+need\s+(?:you\s+)?to\s+)?"
+    r"(?:open|launch|start|run|execute|install|uninstall|remove|delete|create|write|save|make|edit|"
+    r"rename|move|copy|find|search|show|list|check|inspect|set|change|turn|switch|enable|disable|"
+    r"connect|disconnect|download|upload|kill|stop|restart|reboot|shutdown|capture|take|type|click|"
+    r"drag|scroll|close|read|view|report)\b",
+    re.I,
+)
+_CREATIVE_CHAT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:write|make|create|compose|give|tell)\s+(?:me\s+)?(?:a|an|some|the)?\s*"
+    r"(?:short\s+|funny\s+|silly\s+|nice\s+|quick\s+)?"
+    r"(?:poem|haiku|joke|story|essay|song|limerick|riddle|paragraph|sentence|summary|example|"
+    r"list|recipe|caption|email|letter|function|script|code|program|sql|regex|prompt|plan)\b",
+    re.I,
+)
+_NO_TOOLS_RE = re.compile(
+    r"\b(?:i\s+)?(?:do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|can\s+not|am\s+unable\s+to|"
+    r"am\s+not\s+able\s+to|have\s+no|do\s+not\s+have|don'?t\s+have)\b"
+    r"[^.\n]{0,100}?\b(?:tools?|tool\s+access|access\s+to\s+(?:the\s+|your\s+|this\s+|any\s+)?"
+    r"(?:system|machine|computer|device|files?|apps?|applications?|internet|network|terminal|shell|kernel|"
+    r"operating\s+system)|execute\s+(?:commands?|actions?|tasks?|code)|run\s+(?:commands?|programs?|tools?)|"
+    r"perform\s+(?:actions?|tasks?|operations?)|control\s+(?:the\s+|your\s+|this\s+)?(?:system|computer|machine|device)|"
+    r"interact\s+with\s+(?:the\s+|your\s+|this\s+)?(?:system|machine|computer|device))\b"
+    r"|\b(?:as\s+an?\s+(?:ai|language\s+model)|i'?m\s+(?:just\s+)?(?:an?\s+)?(?:ai|language\s+model)|"
+    r"i\s+(?:can'?t|cannot|am\s+unable\s+to)\s+(?:actually\s+)?(?:do|perform|execute|access|control|interact|open|create|run|check|turn|switch)\b)",
+    re.I,
+)
+
+
+def _is_no_tools_refusal(text):
+    return bool(text and _NO_TOOLS_RE.search(text))
 
 
 def _installed_desktop_names():
@@ -392,9 +440,11 @@ def _wireless_request(goal):
     if not _WIRELESS_RE.search(text):
         return None
     g = text.lower()
+    if re.match(r"^\s*(how|what|why|where|when|explain|tell\s+me\s+about)\b", g):
+        return None
     device = "bluetooth" if ("bluetooth" in g or re.search(r"\bbt\b", g)) else "wifi"
     off = re.search(r"\b(off|disable|deactivate|block|stop|shut|kill)\b", g)
-    on = re.search(r"\b(on|enable|activate|unblock|start)\b", g)
+    on = re.search(r"\b(on|enable|activate|unblock|start|open|connect|join|switch\s+on|turn\s+on|plug)\b", g)
     if off and on:
         action = "off" if off.start() < on.start() else "on"
     elif off:
@@ -404,6 +454,28 @@ def _wireless_request(goal):
     else:
         action = "status"
     return {"device": device, "action": action}
+
+
+def _network_request(goal):
+    text = goal or ""
+    if _WIRELESS_RE.search(text) or _MODULE_WORD_RE.search(text) or _BROWSER_GOAL_RE.search(text) or _URL_RE.search(text):
+        return None
+    if not (_NETWORK_RE.search(text) and _NETWORK_ACTION_RE.search(text)):
+        return None
+    return {"cmd": "ip -4 addr; ip route; cat /etc/resolv.conf"}
+
+
+def _shell_command_request(goal):
+    m = _SHELL_CMD_RE.match((goal or "").strip())
+    if not m:
+        return None
+    cmd = m.group(1).strip().strip("`\"'").strip()
+    if not cmd:
+        return None
+    low = re.sub(r"^(?:the\s+|a\s+)", "", cmd.lower())
+    if low in ("terminal", "xterm", "browser", "web browser", "wifi", "wi-fi", "bluetooth"):
+        return None
+    return {"cmd": cmd[:1000]}
 
 
 def _module_request(goal):
@@ -490,9 +562,14 @@ _TOOL_QUERY_RE = re.compile(
 def _needs_tools(goal):
     """Decide whether a non-deterministic goal needs live machine tools instead of plain chat."""
     text = goal or ""
+    if _CREATIVE_CHAT_RE.match(text):
+        return False
     return bool(
         _TOOL_ACTION_RE.search(text)
         or _TOOL_QUERY_RE.search(text)
+        or _IMPERATIVE_RE.match(text)
+        or _network_request(text)
+        or _shell_command_request(text)
         or _browser_request(text)
         or _app_request(text)
         or _wireless_request(text)
@@ -519,8 +596,67 @@ def _deterministic_safety_goal(goal):
         or _app_request(goal)
         or _wireless_request(goal)
         or _module_request(goal)
+        or _network_request(goal)
         or _image_request(goal)
     )
+
+
+def _wireless_summary(res, device, action):
+    if not isinstance(res, dict) or not res:
+        return f"No result for {device} {action}."
+    parts = []
+    ok = bool(res.get("ok"))
+    err = res.get("error") or res.get("stderr")
+    if device == "wifi":
+        ifaces = res.get("wifi_interfaces") or []
+        network = res.get("network") or {}
+        if action in ("on", "off"):
+            verb = "on" if action == "on" else "off"
+            parts.append(f"Wi-Fi switch {verb} requested.")
+        else:
+            parts.append("Wi-Fi status checked.")
+        if ifaces:
+            names = ", ".join(f"{i.get('name')} ({i.get('state') or 'unknown'})" for i in ifaces)
+            parts.append(f"Wi-Fi adapters: {names}.")
+            if res.get("blocked"):
+                parts.append("The Wi-Fi radio is currently blocked.")
+        else:
+            parts.append("No Wi-Fi adapter is present on this machine, so there is no Wi-Fi radio to use or switch.")
+        wired = [
+            i for i in (network.get("interfaces") or [])
+            if not i.get("wireless") and i.get("name") != "lo"
+        ]
+        if wired:
+            bits = []
+            for i in wired:
+                ip = ", ".join(i.get("ipv4") or []) or "no IPv4 address"
+                bits.append(f"{i.get('name')} ({i.get('state') or 'unknown'}, {ip})")
+            parts.append("Wired network: " + "; ".join(bits) + ".")
+        if network.get("default_route"):
+            parts.append("Default route: " + str(network["default_route"]).strip() + ".")
+        elif wired:
+            parts.append("No default route is set.")
+        if not ifaces and wired:
+            parts.append("Use the wired connection for network access on this machine.")
+        if ok and not err:
+            pass
+    else:
+        adapters = res.get("bluetooth_adapters") or []
+        if action in ("on", "off"):
+            parts.append(f"Bluetooth switch {action} requested.")
+        else:
+            parts.append("Bluetooth status checked.")
+        if adapters:
+            parts.append("Bluetooth adapters: " + ", ".join(str(a) for a in adapters) + ".")
+        else:
+            parts.append("No Bluetooth adapter is present on this machine.")
+        if res.get("blocked"):
+            parts.append("Bluetooth is currently blocked.")
+        if res.get("rfkill_output"):
+            parts.append("rfkill: " + " ".join(str(res["rfkill_output"]).split())[:300])
+    if err and not ok:
+        parts.append("Error: " + str(err)[:300])
+    return " ".join(parts)[:4000]
 
 
 class HeuristicBackend:
@@ -576,7 +712,16 @@ class HeuristicBackend:
             if not has("wireless_ctl"):
                 return {"thought": f"{wireless['device'].capitalize()} {wireless['action']}.",
                         "tool": "wireless_ctl", "args": wireless}
-            return final_from_last(f"{wireless['device'].capitalize()} {wireless['action']}.")
+            res = (last or {}).get("result") or {}
+            return {"thought": "Summarizing the wireless and network result.",
+                    "final": _wireless_summary(res, wireless["device"], wireless["action"])}
+
+        network = _network_request(goal)
+        if network:
+            if not has("run_shell", lambda a: "ip" in str(a.get("cmd", "")) and "route" in str(a.get("cmd", ""))):
+                return {"thought": "Checking network interfaces, routes and DNS.",
+                        "tool": "run_shell", "args": {"cmd": network["cmd"]}}
+            return final_from_last("Network status.")
 
         mod_req = _module_request(goal)
         if mod_req:
@@ -673,6 +818,13 @@ class HeuristicBackend:
             return {"thought": "Opening a terminal window on the live display.",
                     "tool": "run_shell",
                     "args": {"cmd": "xterm -title 'Chef Terminal' -bg '#0d0818' -fg '#ede9fe' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1 >/dev/null 2>&1 &"}}
+        shell_req = _shell_command_request(goal)
+        if shell_req:
+            cmd = shell_req["cmd"]
+            if not has("run_shell", lambda a: str(a.get("cmd", "")).strip() == cmd):
+                return {"thought": f"Running the requested shell command: {cmd[:120]}.",
+                        "tool": "run_shell", "args": {"cmd": cmd}}
+            return final_from_last("Command output.")
         if wants_disk and not has("run_shell", lambda a: "df" in str(a.get("cmd", ""))):
             return {"thought": "Checking mounted filesystem usage.",
                     "tool": "run_shell",
@@ -845,20 +997,28 @@ class LlamaServerBackend:
             raise ValueError("empty model response")
         return {"thought": "", "final": content[:4000]}
 
-    def _call(self, goal, history, conversation=None):
-        if not history and _is_pure_greeting(goal):
+    def _call(self, goal, history, conversation=None, force_tool=False):
+        if not force_tool and not history and _is_pure_greeting(goal):
             return self._greet(goal)
         prompt = (
             f"Goal: {goal}\n\nPrevious tool steps:\n{_history_text(history)}\n\n"
             "Next action or final answer:"
         )
+        system = LLAMA_SYSTEM_PROMPT
+        if force_tool:
+            system += (
+                " You have working root tools connected to this machine right now. "
+                "Never say you have no tools, no access, or cannot act. "
+                "You MUST reply now with exactly one JSON object that calls one tool from the list; "
+                "do not reply in plain text."
+            )
         payload = {
             "model": self.model,
             "stream": False,
             "temperature": 0,
-            "max_tokens": 200,
+            "max_tokens": 250 if force_tool else 200,
             "messages": (
-                [{"role": "system", "content": LLAMA_SYSTEM_PROMPT}]
+                [{"role": "system", "content": system}]
                 + _conversation_messages(conversation)
                 + [{"role": "user", "content": prompt}]
             ),
@@ -880,16 +1040,47 @@ class LlamaServerBackend:
             except (ValueError, json.JSONDecodeError):
                 obj = None
             if isinstance(obj, dict) and ("tool" in obj or "final" in obj):
-                return _normalize(obj)
+                action = _normalize(obj)
+                if action.get("final") is not None:
+                    action["_text_only"] = True
+                return action
         if not content:
             raise ValueError("empty model response")
-        return {"thought": "", "final": content[:4000]}
+        return {"thought": "", "final": content[:4000], "_text_only": True}
+
+    @staticmethod
+    def _should_force_tool(action, goal, history):
+        final = str(action.get("final") or "")
+        if _is_no_tools_refusal(final):
+            return True
+        return not history and _needs_tools(goal)
+
+    def _no_tool_final(self, fallback_action, model_text):
+        return {
+            "thought": "The local model did not call a tool and no direct tool matched.",
+            "final": (
+                "I could not match a tool to this goal, so nothing was executed. "
+                "I have root tools for this machine: run_shell (any shell command), file_ops (read/write/list "
+                "files in /root/chef-workspace), launch_app (apps and browser), wireless_ctl (Wi-Fi/Bluetooth), "
+                "kernel_module (drivers), pkg_ctl (packages/apps), service_ctl (services), system_info, "
+                "capture_screen, analyze_image, input_mouse, input_keyboard and dev_server. "
+                "Try a concrete instruction such as: run uname -a, or create test.txt in /root/chef-workspace. "
+                f"Model reply: {str(model_text or '')[:300]}"
+            ),
+            "failed": True,
+        }
 
     def next_action(self, goal, history, tool_schemas=None, conversation=None):
         if _deterministic_safety_goal(goal):
             action = self.fallback.next_action(goal, history, tool_schemas)
             action["_backend"] = "heuristic"
             return action
+        if history and self.last_error:
+            # The local model already failed on this goal; let the deterministic planner finish it.
+            fb = self.fallback.next_action(goal, history, tool_schemas)
+            if fb.get("tool") or not fb.get("failed"):
+                fb["_backend"] = "heuristic"
+                return fb
         try:
             if not history and _is_pure_greeting(goal):
                 action = _call_with_retry(lambda: self._greet(goal))
@@ -897,7 +1088,25 @@ class LlamaServerBackend:
                 action = _call_with_retry(lambda: self._call(goal, history, conversation))
             else:
                 action = _call_with_retry(lambda: self._chat_reply(goal, conversation))
-            action["_backend"] = self.name
+            if action.get("final") is not None and self._should_force_tool(action, goal, history):
+                try:
+                    forced = _call_with_retry(lambda: self._call(goal, history, conversation, force_tool=True))
+                except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError):
+                    forced = {"thought": "", "final": str(action.get("final") or ""), "_text_only": True}
+                if forced.get("tool"):
+                    action = forced
+                else:
+                    refusal = _is_no_tools_refusal(str(forced.get("final") or action.get("final") or ""))
+                    fb = self.fallback.next_action(goal, history, tool_schemas)
+                    if fb.get("tool") or not fb.get("failed"):
+                        fb["_backend"] = "heuristic"
+                        action = fb
+                    elif refusal:
+                        action = self._no_tool_final(fb, forced.get("final") or action.get("final"))
+                    else:
+                        action = forced if forced.get("final") is not None else action
+            if "_backend" not in action:
+                action["_backend"] = self.name
             self.last_error = None
             return action
         except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
