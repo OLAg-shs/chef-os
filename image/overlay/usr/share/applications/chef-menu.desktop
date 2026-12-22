@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Menu
+Comment=Open the Chef OS application menu
+Exec=xdotool key super+r
+Icon=start-here-ubuntu
+Terminal=false
+Categories=System;
+StartupNotify=false

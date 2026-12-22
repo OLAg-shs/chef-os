@@ -1,24 +1,152 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/3.4/menu">
   <menu id="root-menu" label="Chef OS">
-    <item label="Chef AI">
-      <action name="Execute"><command>/usr/local/bin/chef-ui --focus</command></action>
-    </item>
-    <item label="Chef Command Center">
-      <action name="Execute"><command>/usr/local/bin/chef-ui --center</command></action>
-    </item>
-    <item label="App Launcher">
-      <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
-    </item>
-    <item label="Chef Terminal">
-      <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
-    </item>
-    <item label="Capture Screen">
-      <action name="Execute"><command>scrot /run/chef/artifacts/manual-$(date +%s).png</command></action>
-    </item>
+    <!-- Chef OS -->
+    <menu id="chef-menu" label="Chef OS">
+      <item label="Chef AI (focus)">
+        <action name="Execute"><command>/usr/local/bin/chef-ui --focus</command></action>
+      </item>
+      <item label="Chef Command Center">
+        <action name="Execute"><command>/usr/local/bin/chef-ui --center</command></action>
+      </item>
+      <item label="App Launcher (rofi)">
+        <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
+      </item>
+      <item label="Chef Terminal">
+        <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
+      </item>
+      <item label="Capture Screen">
+        <action name="Execute"><command>scrot /root/chef-workspace/screenshot-$(date +%s).png</command></action>
+      </item>
+      <separator/>
+      <item label="Workspace">
+        <action name="Execute"><command>xterm -title 'Workspace' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /root/chef-workspace &amp;&amp; exec sh'</command></action>
+      </item>
+      <item label="Artifacts Folder">
+        <action name="Execute"><command>xterm -title 'Artifacts' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /run/chef/artifacts &amp;&amp; exec sh'</command></action>
+      </item>
+    </menu>
+
     <separator/>
-    <item label="Restart Openbox">
-      <action name="Restart"/>
-    </item>
+
+    <!-- Applications -->
+    <menu id="apps-menu" label="Applications">
+      <menu id="accessories-menu" label="Accessories">
+        <item label="Terminal (xterm)">
+          <action name="Execute"><command>xterm -title 'Chef Terminal' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -b 8 -bw 1</command></action>
+        </item>
+        <item label="UXterm">
+          <action name="Execute"><command>uxterm -title 'UXterm'</command></action>
+        </item>
+        <item label="Text Editor (vi)">
+          <action name="Execute"><command>xterm -title 'vi' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e vi</command></action>
+        </item>
+        <item label="Image Viewer (feh)">
+          <action name="Execute"><command>feh</command></action>
+        </item>
+        <item label="Screenshot (scrot)">
+          <action name="Execute"><command>scrot /root/chef-workspace/screenshot-$(date +%s).png</command></action>
+        </item>
+      </menu>
+      <menu id="internet-menu" label="Internet">
+        <item label="Web Browser (dillo)">
+          <action name="Execute"><command>dillo</command></action>
+        </item>
+        <item label="App Launcher (rofi)">
+          <action name="Execute"><command>/usr/bin/rofi -show drun</command></action>
+        </item>
+        <item label="Run Command (rofi)">
+          <action name="Execute"><command>/usr/bin/rofi -show run</command></action>
+        </item>
+      </menu>
+      <menu id="graphics-menu" label="Graphics">
+        <item label="ImageMagick Display">
+          <action name="Execute"><command>display</command></action>
+        </item>
+        <item label="ImageMagick Convert">
+          <action name="Execute"><command>xterm -title 'convert' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'echo "convert input.png output.jpg"; exec sh'</command></action>
+        </item>
+        <item label="Screenshot (scrot)">
+          <action name="Execute"><command>scrot -s /root/chef-workspace/region-$(date +%s).png</command></action>
+        </item>
+      </menu>
+      <menu id="system-tools-menu" label="System Tools">
+        <item label="System Info (fastfetch)">
+          <action name="Execute"><command>xterm -title 'fastfetch' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e fastfetch</command></action>
+        </item>
+        <item label="Process Monitor (top)">
+          <action name="Execute"><command>xterm -title 'top' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e top</command></action>
+        </item>
+        <item label="Disk Usage (df)">
+          <action name="Execute"><command>xterm -title 'df' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'df -h; echo; read -p "press enter"'</command></action>
+        </item>
+        <item label="Network Status (ip)">
+          <action name="Execute"><command>xterm -title 'network' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'ip -4 addr; echo; ip route; echo; cat /etc/resolv.conf; read -p "press enter"'</command></action>
+        </item>
+        <item label="Kernel Modules (lsmod)">
+          <action name="Execute"><command>xterm -title 'lsmod' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'lsmod; read -p "press enter"'</command></action>
+        </item>
+        <item label="System Log (dmesg)">
+          <action name="Execute"><command>xterm -title 'dmesg' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'dmesg | tail -40; read -p "press enter"'</command></action>
+        </item>
+      </menu>
+      <menu id="settings-menu" label="Settings / Chef">
+        <item label="Chef Command Center">
+          <action name="Execute"><command>/usr/local/bin/chef-ui --center</command></action>
+        </item>
+        <item label="Rofi Theme Selector">
+          <action name="Execute"><command>rofi-theme-selector</command></action>
+        </item>
+        <item label="Restart Openbox">
+          <action name="Restart"/>
+        </item>
+        <item label="Reconfigure Openbox">
+          <action name="Reconfigure"/>
+        </item>
+      </menu>
+    </menu>
+
+    <separator/>
+
+    <!-- Places -->
+    <menu id="places-menu" label="Places">
+      <item label="Home (/root)">
+        <action name="Execute"><command>xterm -title 'Home' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /root &amp;&amp; exec sh'</command></action>
+      </item>
+      <item label="Workspace (/root/chef-workspace)">
+        <action name="Execute"><command>xterm -title 'Workspace' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /root/chef-workspace &amp;&amp; exec sh'</command></action>
+      </item>
+      <item label="Artifacts (/run/chef/artifacts)">
+        <action name="Execute"><command>xterm -title 'Artifacts' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /run/chef/artifacts &amp;&amp; exec sh'</command></action>
+      </item>
+      <item label="Temp (/tmp)">
+        <action name="Execute"><command>xterm -title 'Temp' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /tmp &amp;&amp; exec sh'</command></action>
+      </item>
+      <item label="Config (/root/.config)">
+        <action name="Execute"><command>xterm -title 'Config' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /root/.config &amp;&amp; exec sh'</command></action>
+      </item>
+    </menu>
+
+    <separator/>
+
+    <!-- Session / Power -->
+    <menu id="session-menu" label="Session">
+      <item label="Lock (blank screen)">
+        <action name="Execute"><command>xset s activate</command></action>
+      </item>
+      <item label="Restart Openbox">
+        <action name="Restart"/>
+      </item>
+      <item label="Reconfigure Openbox">
+        <action name="Reconfigure"/>
+      </item>
+      <separator/>
+      <item label="Reboot">
+        <action name="Execute"><command>reboot</command></action>
+      </item>
+      <item label="Power Off">
+        <action name="Execute"><command>poweroff</command></action>
+      </item>
+    </menu>
   </menu>
 </openbox_menu>

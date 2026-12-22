@@ -50,12 +50,12 @@ border_color_hover = #c2678c b0
 background_color_pressed = #1f1f23 f5
 border_color_pressed = #c2678c b0
 
-panel_items = LTSC
+panel_items = F L T S C
 panel_size = 96% 44
 panel_margin = 0 10
 panel_padding = 8 4 8
 panel_background_id = 1
-wm_menu = 1
+wm_menu = 0
 panel_dock = 0
 panel_position = top center horizontal
 panel_layer = top
@@ -121,6 +121,23 @@ systray_icon_size = 18
 systray_icon_asb = 100 0 0
 systray_monitor = 1
 systray_name_filter =
+
+# Application menu button on the nav bar (opens the categorized Openbox menu).
+button = new
+button_icon = start-here-ubuntu
+button_text =
+button_tooltip = Application Menu (right-click for app launcher)
+button_lclick_command = xdotool key super+r
+button_rclick_command = /usr/bin/rofi -show drun
+button_mclick_command = /usr/local/bin/chef-ui --center
+button_uwheel_command =
+button_dwheel_command =
+button_font = JetBrainsMono Nerd Font 9
+button_font_color = #efe6cf 100
+button_padding = 4 0 4
+button_background_id = 0
+button_centered = 1
+button_max_icon_size = 24
 
 launcher_padding = 4 0 6
 launcher_background_id = 0
