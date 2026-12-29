@@ -18,6 +18,9 @@
       <item label="Capture Screen">
         <action name="Execute"><command>scrot /root/chef-workspace/screenshot-$(date +%s).png</command></action>
       </item>
+      <item label="Lock Screen (Super+L)">
+        <action name="Execute"><command>/usr/local/bin/chef-lock</command></action>
+      </item>
       <separator/>
       <item label="Workspace">
         <action name="Execute"><command>xterm -title 'Workspace' -bg '#17171a' -fg '#efe6cf' -fa 'JetBrainsMono Nerd Font' -fs 10 -e sh -c 'cd /root/chef-workspace &amp;&amp; exec sh'</command></action>
@@ -131,7 +134,10 @@
 
     <!-- Session / Power -->
     <menu id="session-menu" label="Session">
-      <item label="Lock (blank screen)">
+      <item label="Lock Screen (Super+L)">
+        <action name="Execute"><command>/usr/local/bin/chef-lock</command></action>
+      </item>
+      <item label="Blank Screen">
         <action name="Execute"><command>xset s activate</command></action>
       </item>
       <item label="Restart Openbox">

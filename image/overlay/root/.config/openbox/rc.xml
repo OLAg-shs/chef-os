@@ -56,6 +56,9 @@
     <keybind key="W-s">
       <action name="Execute"><command>scrot /root/chef-workspace/screenshot-$(date +%s).png</command></action>
     </keybind>
+    <keybind key="W-l">
+      <action name="Execute"><command>/usr/local/bin/chef-lock</command></action>
+    </keybind>
     <keybind key="W-r"><action name="ShowMenu" menu="root-menu"/></keybind>
   </keyboard>
   <mouse>

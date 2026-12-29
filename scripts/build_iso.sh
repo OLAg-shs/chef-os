@@ -78,6 +78,7 @@ chmod 0755 "$ROOTFS/etc/init.d/rcS" \
   "$ROOTFS/usr/local/bin/chef-modeld" \
   "$ROOTFS/usr/local/bin/chef-agentd" \
   "$ROOTFS/usr/local/bin/chef-ui" \
+  "$ROOTFS/usr/local/bin/chef-lock" \
   "$ROOTFS/usr/local/bin/udhcpc.script"
 
 case "$BAKE_MODEL" in
